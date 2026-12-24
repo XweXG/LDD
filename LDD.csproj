@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <!-- ui183：ExportWatch 用 UI Automation（UIAutomationClient/Types）读取第三方软件导出进度条；这两个程序集只在完整 WindowsDesktop 框架引用下可见。 -->
+    <UseWPF>true</UseWPF>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <AssemblyName>LDD</AssemblyName>
+    <RootNamespace>LDD</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\..\assets\ldd.ico</ApplicationIcon>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>true</SelfContained>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="NAudio" Version="2.2.1" />
+    <!-- ui185：游戏帧率改用自建 ETW 实时会话直接监听 Microsoft-Windows-DXGI 的 Present 事件。 -->
+    <PackageReference Include="Microsoft.Diagnostics.Tracing.TraceEvent" Version="3.1.16" />
+    <EmbeddedResource Include="..\..\assets\PresentMon.exe" LogicalName="LDD.PresentMon.exe" />
+    <!-- 图标既嵌进程序集、也随包释放一份到程序目录：单文件发布时旁边没有
+         ldd.ico 也不至于回退到系统默认图标（桌面/任务栏上那个廉价的样子）。 -->
+    <EmbeddedResource Include="..\..\assets\ldd.ico" LogicalName="LDD.ldd.ico" />
+    <!-- ui200：15 类实拍抠图设备图标精灵表 + off/low 静态图集 -->
+    <EmbeddedResource Include="..\..\assets\glyphs\*.png">
+      <LogicalName>LDD.glyphs.%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+    <!-- 启用 UseWPF 后 SDK 的隐式 using 集合不再包含 System.IO / System.Net.Http，这里补回来。 -->
+    <Using Include="System.IO" />
+    <Using Include="System.Net.Http" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,260 @@
+// File: Core/App.cs
+// Namespace: LDD
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Security.Principal;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace LDD
+{
+    internal static class App
+    {
+        internal const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        internal const string RunName = "LDD_Island";
+
+        public static IslandForm Island;
+        public static bool IsAdmin;
+
+        public static void Init()
+        {
+            IsAdmin = DetectAdmin();
+            Log.I("LDD 启动，管理员=" + IsAdmin);
+            Mods.Register("autostart", "开机自启", true);
+            Mods.Register("ipc", "对外调度");
+            Mods.Register("gpu", "显卡与游戏优化");
+            Mods.Register("tray", "托盘");
+
+            // 独立兼容开关：启动时只同步 XG Flow 排除名单，不重启第三方进程。
+            if (CFG.C.XgFlowCompat) XgFlowCompat.Set(true);
+
+            Island = new IslandForm();
+            Island.Show();
+
+            Tray.Init(Island);
+            Mods.Set("tray", MState.Ready);
+
+            AutoStartEnsure();
+            NotifyHub.Start();
+            AiLaunchHub.Start();
+            AudioHub.Start();
+            PerfHub.Start();
+            GameHub.Start();
+            Pipe.Start();
+            Mods.Set("gpu", MState.Ready, "NVAPI 页面已就绪，写入待映射");
+        }
+
+        private static bool DetectAdmin()
+        {
+            try
+            {
+                using (var id = WindowsIdentity.GetCurrent())
+                    return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+            }
+            catch { return false; }
+        }
+
+        // ---------- autostart ----------
+        public static bool AutoStartEnabled()
+        {
+            try
+            {
+                using (var k = Registry.LocalMachine.OpenSubKey(RunKey))
+                    return k?.GetValue(RunName) != null;
+            }
+            catch { return false; }
+        }
+
+        public static void AutoStartEnsure()
+        {
+            if (!IsAdmin)
+            {
+                Mods.Set("autostart", MState.Disabled, "需要管理员权限写入 HKLM");
+                return;
+            }
+            try
+            {
+                using (var k = Registry.LocalMachine.OpenSubKey(RunKey, true))
+                {
+                    if (k == null) { Mods.Set("autostart", MState.Faulted, "Run 键不可写"); return; }
+                    string exe = Process.GetCurrentProcess().MainModule.FileName;
+                    string cur = k.GetValue(RunName) as string;
+                    if (CFG.C.AutoStart && cur != "\"" + exe + "\"")
+                        k.SetValue(RunName, "\"" + exe + "\"");
+                    if (!CFG.C.AutoStart && cur != null)
+                        k.DeleteValue(RunName, false);
+                }
+                Mods.Set("autostart", MState.Ready);
+            }
+            catch (Exception ex)
+            {
+                Mods.Set("autostart", MState.Faulted, ex.Message);
+                Log.E("自启设置失败：" + ex.Message);
+            }
+        }
+
+        // ---------- lifecycle ----------
+        public static void Quit()
+        {
+            Log.I("程序退出，开始回滚");
+            // 每个模块单独兜底：任何一个 Stop 抛异常都不能跳过后面的清理。
+            SafeStop("Perf", PerfHub.Stop);
+            SafeStop("Audio", AudioHub.Stop);
+            SafeStop("Notify", NotifyHub.Stop);
+            SafeStop("Game", GameHub.Stop);
+            SafeStop("AiLaunch", AiLaunchHub.Stop);
+            SafeStop("Pipe", Pipe.Stop);
+
+            try { UI.CloseAll(); } catch (Exception ex) { Log.W("关闭窗口失败：" + ex.Message); }
+            try { CFG.Flush(); } catch (Exception ex) { Log.E("配置落盘失败：" + ex.Message); }
+            try { Tray.Dispose(); } catch (Exception ex) { Log.W("托盘释放失败：" + ex.Message); }
+            try { if (Island != null && !Island.IsDisposed) Island.Dispose(); } catch { }
+            Application.Exit();
+        }
+
+        private static void SafeStop(string name, Action action)
+        {
+            try { action(); }
+            catch (Exception ex) { Log.W(name + " 停止失败：" + ex.Message); }
+        }
+
+        public static void Restart()
+        {
+            try
+            {
+                string exe = Process.GetCurrentProcess().MainModule.FileName;
+                Process.Start(new ProcessStartInfo(exe, "--restart") { UseShellExecute = true });
+            }
+            catch (Exception ex) { Log.E("重启失败：" + ex.Message); }
+            Quit();
+        }
+
+        public static void RelaunchAsAdmin()
+        {
+            try
+            {
+                string exe = Environment.ProcessPath ?? Process.GetCurrentProcess().MainModule.FileName;
+                int oldPid = Process.GetCurrentProcess().Id;
+
+                // 先放一个普通权限的看门狗，再拉起 UAC。这样即使管理员实例
+                // 启动阶段失败，旧实例退出后也会自动补回一个普通实例。
+                try
+                {
+                    Process.Start(new ProcessStartInfo(exe, "--watchdog " + oldPid)
+                    {
+                        UseShellExecute = true,
+                        WorkingDirectory = Path.GetDirectoryName(exe)
+                    });
+                }
+                catch (Exception ex) { Log.W("提权看门狗启动失败：" + ex.Message); }
+
+                var psi = new ProcessStartInfo(exe)
+                {
+                    UseShellExecute = true,
+                    Verb = "runas",
+                    Arguments = "--restart",
+                    WorkingDirectory = Path.GetDirectoryName(exe)
+                };
+                var p = Process.Start(psi);
+                Thread.Sleep(1200);
+                bool earlyExit = p == null;
+                try { if (p != null) earlyExit = p.HasExited; } catch { }
+                if (earlyExit)
+                {
+                    Log.E("管理员实例未能启动，保留当前实例");
+                    MessageBox.Show("管理员实例启动失败，已继续使用当前普通实例。", "LDD",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                Quit();
+            }
+            catch (Exception ex)
+            {
+                Log.W("提权重启被取消或失败：" + ex.Message);
+                MessageBox.Show("未能获得管理员权限，程序继续以普通权限运行。", "LDD",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        }
+    }
+
+    internal static class UI
+    {
+        private static SettingsForm _settings;
+        private static DebugForm _debug;
+        private static System.Threading.Timer _settingsKeeper;
+
+        public static void OpenSettings()
+        {
+            if (_settings == null || _settings.IsDisposed)
+            {
+                _settings = new SettingsForm();
+            }
+            // 让设置窗成为灵动岛的 owned window：XG Flow 的自动窗口编排
+            // 不会把它当成独立顶层窗口挪走，设置页也不会开一秒就被压回后台。
+            try
+            {
+                if (App.Island != null && App.Island.IsHandleCreated && _settings.Owner == null)
+                    _settings.Owner = App.Island;
+            }
+            catch { }
+            _settings.Show();
+            if (_settings.WindowState == FormWindowState.Minimized) _settings.WindowState = FormWindowState.Normal;
+            // 小屏幕/缩放下设置窗默认可能落到屏幕外，右边被裁掉一截；这里以
+            // 灵动岛右边缘为锚点，让设置窗右边缘与岛对齐，再夹到工作区。
+            try
+            {
+                var anchor = App.Island != null ? App.Island.Bounds : new Rectangle(0, 0, 1280, 720);
+                int x = anchor.Right - _settings.Width;
+                int y = anchor.Bottom + 8;
+                x = Math.Max(8, x);
+                y = Math.Max(8, y);
+                var wa = Screen.FromControl(_settings).WorkingArea;
+                // Screen 在 150% 缩放下可能返回逻辑尺寸，只用它兜底真正的负坐标；
+                // 右边缘优先贴着岛，避免再次出现“设置右边被裁掉”。
+                if (x + _settings.Width > wa.Right - 8)
+                    x = Math.Max(8, wa.Right - _settings.Width - 8);
+                if (y + _settings.Height > wa.Bottom - 8)
+                    y = Math.Max(8, wa.Bottom - _settings.Height - 8);
+                _settings.Location = new Point(x, y);
+            }
+            catch { }
+            try { Nat.ShowWindow(_settings.Handle, 9); } catch { }
+            _settings.Activate();
+            _settings.BringToFront();
+            try { _settingsKeeper?.Dispose(); } catch { }
+            _settingsKeeper = new System.Threading.Timer(_ =>
+            {
+                var f = _settings;
+                try
+                {
+                    if (f == null || f.IsDisposed || !f.IsHandleCreated || f.UserMinimizing) return;
+                    bool iconic = Nat.IsIconic(f.Handle);
+                    bool visible = Nat.IsWindowVisible(f.Handle);
+                    if (!iconic && visible) return;
+                    f.BeginInvoke(new Action(f.RecoverFromMinimize));
+                }
+                catch { }
+            }, null, 350, 350);
+        }
+
+        public static void OpenDebug()
+        {
+            if (_debug == null || _debug.IsDisposed) _debug = new DebugForm();
+            _debug.Show();
+            _debug.Activate();
+        }
+
+        /// <summary>统一收掉设置/调试窗和设置窗恢复定时器，避免退出后 Timer 还持有窗体。</summary>
+        public static void CloseAll()
+        {
+            try { _settingsKeeper?.Dispose(); } catch { }
+            _settingsKeeper = null;
+            try { if (_settings != null && !_settings.IsDisposed) _settings.Close(); } catch { }
+            try { if (_debug != null && !_debug.IsDisposed) _debug.Close(); } catch { }
+            _settings = null;
+            _debug = null;
+        }
+    }
+}

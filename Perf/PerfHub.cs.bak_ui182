@@ -1,0 +1,306 @@
+// File: Perf/PerfHub.cs
+// Namespace: LDD
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Threading;
+using Microsoft.Win32;
+
+namespace LDD
+{
+    internal static class PerfHub
+    {
+        internal class Plan { public string Guid; public string Name; }
+
+        private static readonly List<Plan> _plans = new List<Plan>();
+        private static readonly Dictionary<int, (string name, uint cls)> _orig = new Dictionary<int, (string, uint)>();
+        private static bool _running;
+        private static IntPtr _nvGpu = IntPtr.Zero;
+        private static bool _nvReady;
+        private static PerfItem _last = new PerfItem();
+        private static ulong _prevIdle, _prevKernel, _prevUser;
+
+        private static readonly Dictionary<string, string> Known = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            { "381b4222-f694-41f0-9685-ff5bb260df2e", "平衡" },
+            { "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", "高性能" },
+            { "a1841308-3541-4fab-bc81-f71556f20b4a", "节能" },
+            { "e9a42b02-d5df-448d-aa00-03f14749eb61", "卓越性能" }
+        };
+
+        public static IReadOnlyList<Plan> Plans => _plans;
+        public static PerfItem Last => _last;
+
+        public static void Start()
+        {
+            Mods.Register("power", "整机性能调度", true);
+            try
+            {
+                LoadPlans();
+                _nvReady = InitNvml();
+                Mods.Set("power", MState.Ready);
+            }
+            catch (Exception ex)
+            {
+                Mods.Set("power", MState.Faulted, ex.Message);
+                Log.E("性能模块启动失败：" + ex.Message);
+            }
+            RollbackLeftover();
+            _running = true;
+            new Thread(Loop) { IsBackground = true, Name = "LDD-Perf" }.Start();
+        }
+
+        private static void LoadPlans()
+        {
+            _plans.Clear();
+            try
+            {
+                using (var root = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes"))
+                {
+                    if (root != null)
+                    {
+                        foreach (var name in root.GetSubKeyNames())
+                        {
+                            if (!Guid.TryParse(name, out _)) continue;
+                            string known = Known.TryGetValue(name, out var n) ? n : name;
+                            _plans.Add(new Plan { Guid = name, Name = known });
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) { Log.W("读取电源计划失败：" + ex.Message); }
+            if (_plans.Count == 0)
+                foreach (var kv in Known) _plans.Add(new Plan { Guid = kv.Key, Name = kv.Value });
+        }
+
+        public static string ActivePlanGuid()
+        {
+            try
+            {
+                using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes"))
+                    return k?.GetValue("ActivePowerScheme") as string ?? "";
+            }
+            catch { return ""; }
+        }
+
+        public static bool SetPlan(string guid)
+        {
+            try
+            {
+                if (!Guid.TryParse(guid, out var g)) return false;
+                int hr = Nat.PowerSetActiveScheme(IntPtr.Zero, ref g);
+                Log.I("切换电源计划 " + guid + " hr=" + hr);
+                return hr == 0;
+            }
+            catch (Exception ex) { Log.E("切换电源计划失败：" + ex.Message); return false; }
+        }
+
+        private static bool InitNvml()
+        {
+            try
+            {
+                if (Nat.NvmlInit() != 0) return false;
+                if (Nat.NvmlDeviceGetCount(out uint n) != 0 || n == 0) return false;
+                if (Nat.NvmlDeviceGetHandleByIndex(0, out _nvGpu) != 0) return false;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static void Loop()
+        {
+            while (_running)
+            {
+                try
+                {
+                    _last.Cpu = Cpu();
+                    _last.Ram = Ram();
+                    _last.Gpu = Gpu(out int temp);
+                    _last.Temp = temp;
+                    var sp = Battery();
+                    _last.Battery = sp.Item1;
+                    _last.Ac = sp.Item2;
+                    string ag = ActivePlanGuid();
+                    foreach (var p in _plans) if (p.Guid == ag) _last.Plan = p.Name;
+                    Mods.Raise("perf", _last);
+                }
+                catch (Exception ex) { Log.W("性能采样失败：" + ex.Message); }
+                Thread.Sleep(1000);
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MEMSTAT { public uint Length; public uint MemoryLoad; public ulong TotalPhys, AvailPhys, TotalPageFile, AvailPageFile, TotalVirtual, AvailVirtual, AvailExtendedVirtual; }
+        [DllImport("kernel32.dll")]
+        private static extern void GlobalMemoryStatusEx(ref MEMSTAT s);
+        [DllImport("kernel32.dll")]
+        private static extern bool GetSystemTimes(out ulong idle, out ulong kernel, out ulong user);
+
+        private static int Ram()
+        {
+            var m = new MEMSTAT { Length = (uint)Marshal.SizeOf<MEMSTAT>() };
+            GlobalMemoryStatusEx(ref m);
+            return (int)m.MemoryLoad;
+        }
+
+        private static int Cpu()
+        {
+            if (!GetSystemTimes(out ulong idle, out ulong kernel, out ulong user)) return -1;
+            if (_prevKernel == 0) { _prevIdle = idle; _prevKernel = kernel; _prevUser = user; return -1; }
+            ulong di = idle - _prevIdle, dk = kernel - _prevKernel, du = user - _prevUser;
+            _prevIdle = idle; _prevKernel = kernel; _prevUser = user;
+            ulong total = dk + du;
+            if (total == 0) return 0;
+            return (int)Math.Round((total - di) * 100.0 / total);
+        }
+
+        private static int Gpu(out int temp)
+        {
+            temp = -1;
+            if (!_nvReady) return -1;
+            try
+            {
+                if (Nat.nvmlDeviceGetUtilizationRates(_nvGpu, out var u) != 0) return -1;
+                if (Nat.nvmlDeviceGetTemperature(_nvGpu, 0, out uint t) == 0) temp = (int)t;
+                return (int)u.Gpu;
+            }
+            catch { return -1; }
+        }
+
+        private static (int, bool) Battery()
+        {
+            try
+            {
+                if (!Nat.GetSystemPowerStatus(out var s)) return (-1, true);
+                if ((s.BatteryFlag & 128) != 0) return (-1, true);
+                if (s.BatteryLifePercent == 255) return (-1, true);
+                return ((int)s.BatteryLifePercent, s.ACLineStatus == 1);
+            }
+            catch { return (-1, true); }
+        }
+
+        // ---------- 进程调度 ----------
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint GetPriorityClass(IntPtr h);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern int GetProcessId(IntPtr h);
+
+        public static void BoostGames()
+        {
+            if (!CFG.C.GameBoost) return;
+            foreach (var name in CFG.C.GameProcesses)
+            {
+                foreach (var p in SafeProcesses(name))
+                {
+                    try
+                    {
+                        IntPtr h = Nat.OpenProcess(0x0200 | 0x1000, false, p.Id);
+                        if (h == IntPtr.Zero) continue;
+                        try
+                        {
+                            if (!_orig.ContainsKey(p.Id))
+                                _orig[p.Id] = (p.ProcessName, GetPriorityClass(h));
+                            Nat.SetPriorityClass(h, 0x00000080);
+                            var t = new Nat.PROCESS_POWER_THROTTLING_STATE
+                            { Version = 1, ControlMask = 0x1, StateMask = 0x0 };
+                            Nat.SetProcessInformation(h, 4, ref t, Marshal.SizeOf(t));
+                        }
+                        finally { Nat.CloseHandle(h); }
+                    }
+                    catch (Exception ex) { Log.W("提升进程优先级失败 " + p.ProcessName + "：" + ex.Message); }
+                }
+            }
+            SaveSnapshot();
+        }
+
+        private static IEnumerable<Process> SafeProcesses(string name)
+        {
+            Process[] arr;
+            try { arr = Process.GetProcessesByName(name); } catch { yield break; }
+            foreach (var p in arr) yield return p;
+        }
+
+        public static void UnboostGames()
+        {
+            foreach (var kv in _orig)
+            {
+                try
+                {
+                    IntPtr h = Nat.OpenProcess(0x0200 | 0x1000, false, kv.Key);
+                    if (h == IntPtr.Zero) continue;
+                    try { Nat.SetPriorityClass(h, kv.Value.cls); }
+                    finally { Nat.CloseHandle(h); }
+                }
+                catch { }
+            }
+            _orig.Clear();
+            SaveSnapshot();
+        }
+
+        private class Snap { public string Scheme { get; set; } public List<ProcSnap> Procs { get; set; } = new List<ProcSnap>(); }
+        private class ProcSnap { public int Pid { get; set; } public string Name { get; set; } public uint Cls { get; set; } }
+
+        private static void SaveSnapshot()
+        {
+            try
+            {
+                var s = new Snap { Scheme = ActivePlanGuid() };
+                foreach (var kv in _orig) s.Procs.Add(new ProcSnap { Pid = kv.Key, Name = kv.Value.name, Cls = kv.Value.cls });
+                CFG.SaveSnapshot("perf_snapshot.json", JsonSerializer.Serialize(s));
+            }
+            catch { }
+        }
+
+        public static void RestoreAll()
+        {
+            try
+            {
+                UnboostGames();
+                string ag = ActivePlanGuid();
+                if (!string.IsNullOrEmpty(CFG.C.PowerPlanGuid))
+                    SetPlan(CFG.C.PowerPlanGuid);
+                else if (!string.IsNullOrEmpty(ag))
+                    SetPlan(ag);
+                Log.I("性能参数已回滚");
+            }
+            catch (Exception ex) { Log.E("回滚失败：" + ex.Message); }
+        }
+
+        private static void RollbackLeftover()
+        {
+            string json = CFG.ReadSnapshot("perf_snapshot.json");
+            if (string.IsNullOrEmpty(json)) return;
+            try
+            {
+                var s = JsonSerializer.Deserialize<Snap>(json);
+                if (s == null) return;
+                foreach (var p in s.Procs)
+                {
+                    try
+                    {
+                        var pr = Process.GetProcessById(p.Pid);
+                        if (pr.ProcessName != p.Name) continue;
+                        IntPtr h = Nat.OpenProcess(0x0200, false, p.Pid);
+                        if (h == IntPtr.Zero) continue;
+                        Nat.SetPriorityClass(h, p.Cls);
+                        Nat.CloseHandle(h);
+                    }
+                    catch { }
+                }
+                if (!string.IsNullOrEmpty(s.Scheme) && s.Scheme != ActivePlanGuid()) SetPlan(s.Scheme);
+                CFG.DropSnapshot("perf_snapshot.json");
+                Log.I("检测到上次残留的性能改动，已还原");
+            }
+            catch (Exception ex) { Log.W("残留回滚失败：" + ex.Message); }
+        }
+
+        public static void Stop()
+        {
+            _running = false;
+            RestoreAll();
+        }
+    }
+}

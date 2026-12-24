@@ -1,0 +1,456 @@
+// File: Media/AudioHub.cs
+// Namespace: LDD
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+using NAudio.CoreAudioApi;
+using NAudio.Dsp;
+using NAudio.Wave;
+using Windows.Storage.Streams;
+
+namespace LDD
+{
+    internal static class AudioHub
+    {
+        private static MMDeviceEnumerator _enum;
+        private static MMDevice _dev;
+        private static bool _running;
+        private static int _lastVolume = -1;
+
+        private static WasapiLoopbackCapture _capture;
+        private static readonly object _bufLock = new object();
+        private static float[] _samples = new float[1024];
+        private static int _fill;
+        private static long _lastFft;
+        private static volatile bool _playing;
+        private static Complex[] _fftCx;
+        private static float[] _fftFrame;
+        /// <summary>最近一次 FFT 的峰值与次数（调试探针用，验证回环频谱是否真的有数据）。</summary>
+        internal static float BandsPeak { get; private set; }
+        internal static long FftCount;
+
+        private static string _lastMediaKey = "";
+        private static Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager _mgr;
+        private static Windows.Media.Control.GlobalSystemMediaTransportControlsSession _session;
+        private static long _durationMs;
+        private static long _positionMs;
+        private static long _timelineStartMs;
+        private static long _seekAt;
+        private static long _seekTargetMs;
+        private static string _coverKey = "";
+        private static Color[] _coverColors = new Color[0];
+
+        public static Color[] CoverColors => _coverColors;
+        public static int CoverVersion { get; private set; }
+
+        public static void Start()
+        {
+            Mods.Register("volume", "音量联动");
+            Mods.Register("media", "媒体与频谱");
+            try
+            {
+                _enum = new MMDeviceEnumerator();
+                Bind();
+                Mods.Set("volume", MState.Ready);
+            }
+            catch (Exception ex)
+            {
+                Mods.Set("volume", MState.Disabled, ex.Message);
+                Log.E("音量模块启动失败：" + ex.Message);
+            }
+
+            try
+            {
+                if (CFG.C.SpectrumOn) StartSpectrum();
+                Mods.Set("media", MState.Ready);
+            }
+            catch (Exception ex)
+            {
+                Mods.Set("media", MState.Faulted, ex.Message);
+                Log.E("频谱启动失败：" + ex.Message);
+            }
+
+            _running = true;
+            new Thread(MediaLoop) { IsBackground = true, Name = "LDD-Media" }.Start();
+            new Thread(DeviceWatch) { IsBackground = true, Name = "LDD-Device" }.Start();
+        }
+
+        private static void Bind()
+        {
+            _dev = _enum.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            if (_dev == null) return;
+            _dev.AudioEndpointVolume.OnVolumeNotification += data =>
+            {
+                try
+                {
+                    int v = (int)Math.Round(data.MasterVolume * 100);
+                    if (data.Muted) v = 0;
+                    if (v == _lastVolume) return;
+                    _lastVolume = v;
+                    Mods.Raise("volume", v);
+                }
+                catch (Exception ex) { Log.W("音量回调异常：" + ex.Message); }
+            };
+            _lastVolume = (int)Math.Round(_dev.AudioEndpointVolume.MasterVolumeLevelScalar * 100);
+        }
+
+        private static void DeviceWatch()
+        {
+            while (_running)
+            {
+                Thread.Sleep(3000);
+                try
+                {
+                    var cur = _enum.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                    if (cur == null || _dev == null || cur.ID != _dev.ID) Bind();
+                }
+                catch { }
+            }
+        }
+
+        private static void StartSpectrum()
+        {
+            _capture = new WasapiLoopbackCapture();
+            var wf = _capture.WaveFormat;
+            _capture.DataAvailable += (s, e) =>
+            {
+                try { Feed(e.Buffer, e.BytesRecorded, wf); }
+                catch (Exception ex) { Log.W("频谱数据异常：" + ex.Message); }
+            };
+            _capture.RecordingStopped += (s, e) => { };
+            _capture.StartRecording();
+            Log.I("回环频谱已启动：" + wf.SampleRate + "Hz / " + wf.BitsPerSample + "bit / " + wf.Channels + "ch");
+        }
+
+        private static void Feed(byte[] buffer, int bytes, WaveFormat wf)
+        {
+            // 没有音乐在播放时不做 FFT，也不每 33ms 分配一批 Complex/float 数组。
+            // 这既降低常驻 CPU，也避免“没歌还一直占内存”的假象。
+            if (!_playing) { lock (_bufLock) _fill = 0; return; }
+            int ch = Math.Max(1, wf.Channels);
+            int step = wf.BitsPerSample / 8;
+            int frames = bytes / (step * ch);
+            lock (_bufLock)
+            {
+                for (int i = 0; i < frames; i++)
+                {
+                    float v;
+                    if (wf.BitsPerSample == 32 && wf.Encoding == WaveFormatEncoding.IeeeFloat)
+                        v = BitConverter.ToSingle(buffer, i * step * ch);
+                    else if (wf.BitsPerSample == 16)
+                        v = BitConverter.ToInt16(buffer, i * step * ch) / 32768f;
+                    else
+                        v = 0;
+                    _samples[_fill++] = v;
+                    if (_fill >= _samples.Length)
+                    {
+                        _fill = 0;
+                        if (Environment.TickCount64 - _lastFft >= 33)
+                        {
+                            _lastFft = Environment.TickCount64;
+                            Compute();
+                        }
+                    }
+                }
+            }
+        }
+
+        private static void Compute()
+        {
+            int n = 1024, m = 10;
+            if (_fftCx == null || _fftCx.Length != n)
+            {
+                _fftCx = new Complex[n];
+                _fftFrame = new float[n];
+            }
+            var cx = _fftCx;
+            var frame = _fftFrame;
+            Array.Copy(_samples, frame, n);
+            for (int i = 0; i < n; i++)
+            {
+                double w = 0.54 - 0.46 * Math.Cos(2 * Math.PI * i / (n - 1));
+                cx[i].X = (float)(frame[i] * w);
+                cx[i].Y = 0;
+            }
+            FastFourierTransform.FFT(true, m, cx);
+
+            int bands = 20;
+            float[] outp = new float[bands];
+            int sampleRate = _capture?.WaveFormat.SampleRate ?? 48000;
+            double binHz = sampleRate / (double)n;
+            for (int b = 0; b < bands; b++)
+            {
+                double f0 = 80 * Math.Pow(12000.0 / 80, b / (double)bands);
+                double f1 = 80 * Math.Pow(12000.0 / 80, (b + 1) / (double)bands);
+                int i0 = Math.Max(1, (int)(f0 / binHz));
+                int i1 = Math.Min(n / 2 - 1, (int)(f1 / binHz) + 1);
+                float max = 0;
+                for (int i = i0; i <= i1; i++)
+                {
+                    float mag = (float)Math.Sqrt(cx[i].X * cx[i].X + cx[i].Y * cx[i].Y);
+                    if (mag > max) max = mag;
+                }
+                outp[b] = Math.Min(1f, (float)(max * 3.0));
+            }
+            float peak = 0;
+            foreach (var v in outp) peak = Math.Max(peak, v);
+            BandsPeak = peak;
+            FftCount++;
+            if (peak < 0.02f) for (int i = 0; i < bands; i++) outp[i] = 0;
+            Mods.Raise("spectrum", outp);
+        }
+
+        private static async void MediaLoop()
+        {
+            while (_running)
+            {
+                try
+                {
+                    if (_mgr == null)
+                        _mgr = await Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+                    var session = _mgr?.GetCurrentSession();
+                    _session = session;
+                    if (session != null)
+                    {
+                        var props = await session.TryGetMediaPropertiesAsync();
+                        string title = props?.Title ?? "";
+                        string artist = props?.Artist ?? "";
+                        string ck = title + "|" + artist;
+                        if (ck != _coverKey && !string.IsNullOrEmpty(title))
+                        {
+                            _coverKey = ck;
+                            try
+                            {
+                                if (props?.Thumbnail != null)
+                                    _coverColors = await LoadCoverColorsAsync(props.Thumbnail);
+                                else _coverColors = new Color[0];
+                            }
+                            catch (Exception ex)
+                            {
+                                _coverColors = new Color[0];
+                                Log.W("封面取色失败：" + ex.Message);
+                            }
+                            CoverVersion++;
+                            Mods.Raise("cover", _coverColors);
+                        }
+                        var info = session.GetPlaybackInfo();
+                        bool playing = info?.PlaybackStatus ==
+                                       Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                        _playing = playing;
+
+                        long pos = 0, dur = 0, start = 0;
+                        double stale = 0;
+                        try
+                        {
+                            var tl = session.GetTimelineProperties();
+                            start = (long)Math.Max(0, tl.StartTime.TotalMilliseconds);
+                            pos = (long)Math.Max(0, tl.Position.TotalMilliseconds);
+                            dur = (long)Math.Max(0, tl.EndTime.TotalMilliseconds - tl.StartTime.TotalMilliseconds);
+                            // 有些播放器 StartTime 不是 0，跳转必须带上这个偏移，
+                            // 否则进度条拖到中间时播放器会跳到开头附近。
+                            if (dur > 0 && pos < start) pos += start;
+                            // SMTC 的 Position 只在 LastUpdatedTime 那一刻成立。
+                            // 抖音、Media Player、浏览器这类源十几秒才刷新一次时间轴，
+                            // 直接读 Position 显示的是“十几秒前”的旧进度——现象就是
+                            // 播放中岛上的时间和声音对不上。播放中必须按“现在 − 上次更新”外推。
+                            if (playing)
+                            {
+                                double since = (DateTimeOffset.Now - tl.LastUpdatedTime).TotalMilliseconds;
+                                if (since > 0 && since < 120000) stale = since;
+                            }
+                        }
+                        catch { }
+                        pos += (long)stale;
+                        _timelineStartMs = start;
+                        // UI 用相对媒体起点的位置；SMTC 有些播放器报的是时间轴绝对位置。
+                        if (dur > 0 && pos < start) pos += start;
+                        long rel = Math.Max(0, pos - start);
+                        if (dur > 0) rel = Math.Min(dur, rel);
+                        _positionMs = rel;
+                        _durationMs = dur;
+                        // 刚拖过进度条时，SMTC 可能还在报拖动前的位置。
+                        // 1.6 秒内用拖动目标做乐观进度，避免把手“弹回去”。
+                        if (_seekTargetMs > 0 && Environment.TickCount64 - _seekAt < 1600)
+                        {
+                            long sp = _seekTargetMs;
+                            if (playing) sp += Math.Max(0, Environment.TickCount64 - _seekAt);
+                            if (dur > 0) sp = Math.Max(0, Math.Min(dur, sp));
+                            _positionMs = sp;
+                            rel = sp;
+                        }
+                        else
+                        {
+                            _seekTargetMs = 0;
+                        }
+
+                        string key = title + "|" + artist + "|" + playing;
+                        if (key != _lastMediaKey || dur > 0)
+                        {
+                            _lastMediaKey = key;
+                            Mods.Raise("media", new MediaItem
+                            {
+                                Title = title,
+                                Artist = artist,
+                                Playing = playing,
+                                PositionMs = rel,
+                                DurationMs = dur
+                            });
+                        }
+                    }
+                    else if (_lastMediaKey.Length > 0)
+                    {
+                        // 播放器完全退出 SMTC 时 GetCurrentSession() 会变 null。
+                        // 必须显式发一条“已停止”，否则岛会一直保留上一首的播放面板。
+                        _lastMediaKey = "";
+                        _playing = false;
+                        _coverKey = "";
+                        _coverColors = new Color[0];
+                        CoverVersion++;
+                        Mods.Raise("media", new MediaItem
+                        {
+                            Title = "",
+                            Artist = "",
+                            Playing = false,
+                            PositionMs = 0,
+                            DurationMs = 0
+                        });
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (ex.HResult != unchecked((int)0x80040154)) Log.W("SMTC 读取失败：" + ex.Message);
+                    Mods.Set("media", MState.Disabled, "SMTC 不可用");
+                    break;
+                }
+                await Task.Delay(500);
+            }
+        }
+
+        private static async Task<Color[]> LoadCoverColorsAsync(IRandomAccessStreamReference reference)
+        {
+            using (var stream = await reference.OpenReadAsync())
+            {
+                uint size = (uint)stream.Size;
+                if (size <= 0 || size > 16 * 1024 * 1024) return new Color[0];
+                var bytes = new byte[size];
+                using (var reader = new DataReader(stream.GetInputStreamAt(0)))
+                {
+                    await reader.LoadAsync(size);
+                    reader.ReadBytes(bytes);
+                }
+                using (var ms = new MemoryStream(bytes))
+                using (var bmp = new Bitmap(ms))
+                    return ExtractColors(bmp);
+            }
+        }
+
+        private static Color[] ExtractColors(Bitmap src)
+        {
+            using (var small = new Bitmap(24, 24, PixelFormat.Format32bppArgb))
+            {
+                using (var g = Graphics.FromImage(small))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.DrawImage(src, new Rectangle(0, 0, 24, 24));
+                }
+                var counts = new Dictionary<int, int>();
+                for (int y = 0; y < 24; y++)
+                {
+                    for (int x = 0; x < 24; x++)
+                    {
+                        var c = small.GetPixel(x, y);
+                        int lum = (c.R * 299 + c.G * 587 + c.B * 114) / 1000;
+                        if (lum < 32 || lum > 246) continue;
+                        int q = ((c.R >> 4) << 8) | ((c.G >> 4) << 4) | (c.B >> 4);
+                        counts.TryGetValue(q, out int n);
+                        counts[q] = n + 1;
+                    }
+                }
+                var list = new List<KeyValuePair<int, int>>(counts);
+                list.Sort((a, b) => b.Value.CompareTo(a.Value));
+                var picked = new List<Color>();
+                foreach (var kv in list)
+                {
+                    int q = kv.Key;
+                    var c = Color.FromArgb(255, ((q >> 8) & 15) * 17, ((q >> 4) & 15) * 17, (q & 15) * 17);
+                    bool far = true;
+                    foreach (var p in picked)
+                    {
+                        if (Math.Abs(p.R - c.R) + Math.Abs(p.G - c.G) + Math.Abs(p.B - c.B) < 120) { far = false; break; }
+                    }
+                    if (far) picked.Add(c);
+                    if (picked.Count >= 3) break;
+                }
+                if (picked.Count == 0) picked.Add(Color.FromArgb(90, 130, 190));
+                return picked.ToArray();
+            }
+        }
+
+        public static async void TogglePlayPause()
+        {
+            try
+            {
+                var s = _session;
+                if (s == null) return;
+                bool ok = await s.TryTogglePlayPauseAsync();
+                Log.I("媒体：切换播放状态 " + (ok ? "ok" : "失败"));
+            }
+            catch (Exception ex) { Log.W("媒体播放/暂停失败：" + ex.Message); }
+        }
+
+        public static async void SkipNext()
+        {
+            try
+            {
+                var s = _session;
+                if (s == null) return;
+                bool ok = await s.TrySkipNextAsync();
+                Log.I("媒体：下一首 " + (ok ? "ok" : "失败"));
+            }
+            catch (Exception ex) { Log.W("媒体下一首失败：" + ex.Message); }
+        }
+
+        public static async void SkipPrevious()
+        {
+            try
+            {
+                var s = _session;
+                if (s == null) return;
+                bool ok = await s.TrySkipPreviousAsync();
+                Log.I("媒体：上一首 " + (ok ? "ok" : "失败"));
+            }
+            catch (Exception ex) { Log.W("媒体上一首失败：" + ex.Message); }
+        }
+
+        public static async void SeekTo(double pct)
+        {
+            try
+            {
+                var s = _session;
+                if (s == null || _durationMs <= 0) return;
+                pct = Math.Max(0, Math.Min(1, pct));
+                long target = (long)(pct * _durationMs);
+                _seekTargetMs = target;
+                _seekAt = Environment.TickCount64;
+                _positionMs = target;
+                // TryChangePlaybackPositionAsync 使用时间轴位置，部分播放器有 StartTime 偏移。
+                long ticks = (_timelineStartMs + target) * 10000;
+                bool ok = await s.TryChangePlaybackPositionAsync(ticks);
+                Log.I("媒体：跳转 " + (ok ? "ok" : "失败") + " @" + target + "ms");
+            }
+            catch (Exception ex) { Log.W("媒体跳转失败：" + ex.Message); }
+        }
+
+        public static void Stop()
+        {
+            _running = false;
+            try { _capture?.StopRecording(); _capture?.Dispose(); } catch { }
+            try { _dev?.Dispose(); _enum?.Dispose(); } catch { }
+        }
+    }
+}

@@ -1,0 +1,117 @@
+// File: Ui/Gauge.cs
+// Namespace: LDD
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Windows.Forms;
+using Timer = System.Windows.Forms.Timer;
+
+namespace LDD
+{
+    internal class Gauge : Control
+    {
+        public int Min = 0, Max = 100, Step = 1, Value;
+        public string Unit = "";
+        public event EventHandler ValueChanged;
+
+        private bool _minusDown, _plusDown;
+        private readonly Timer _repeat = new Timer { Interval = 60 };
+
+        public Gauge()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            Height = 34;
+            _repeat.Tick += (s, e) => { if (_minusDown) Nudge(-Step); else if (_plusDown) Nudge(Step); };
+        }
+
+        public void SetValue(int v, bool fire = false)
+        {
+            v = Math.Max(Min, Math.Min(Max, v));
+            if (v == Value) return;
+            Value = v;
+            Invalidate();
+            if (fire) ValueChanged?.Invoke(this, EventArgs.Empty);
+        }
+
+        private void Nudge(int d)
+        {
+            SetValue(Value + d, true);
+        }
+
+        private Rectangle ValueRect => new Rectangle(Width - 176, 5, 72, 24);
+        private Rectangle MinusRect => new Rectangle(Width - 94, 6, 26, 22);
+        private Rectangle PlusRect => new Rectangle(Width - 42, 6, 26, 22);
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            bool en = Enabled;
+            var track = new Rectangle(0, 12, Math.Max(10, Width - 186), 8);
+            using (var b = new SolidBrush(en ? Color.FromArgb(56, 58, 64) : Color.FromArgb(40, 40, 44)))
+            {
+                using (var p = Rounded(track, 4)) g.FillPath(b, p);
+            }
+            double pct = (Value - Min) / (double)Math.Max(1, Max - Min);
+            int w = Math.Max(6, (int)(track.Width * pct));
+            using (var b = new SolidBrush(en ? Color.FromArgb(238, 242, 248) : Color.FromArgb(92, 96, 104)))
+            {
+                using (var p = Rounded(new Rectangle(track.X, track.Y, w, track.Height), 4)) g.FillPath(b, p);
+            }
+            using (var b = new SolidBrush(en ? Color.FromArgb(230, 234, 240) : Color.FromArgb(120, 124, 132)))
+            {
+                using (var f = new Font("Microsoft YaHei UI", 8.5f))
+                using (var sf = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+                    g.DrawString(Value + Unit, f, b, ValueRect, sf);
+            }
+            Btn(g, MinusRect, "−", _minusDown, en);
+            Btn(g, PlusRect, "+", _plusDown, en);
+        }
+
+        private void Btn(Graphics g, Rectangle r, string t, bool down, bool en)
+        {
+            using (var b = new SolidBrush(!en ? Color.FromArgb(36, 36, 40) : (down ? Color.FromArgb(74, 76, 84) : Color.FromArgb(48, 50, 56))))
+            using (var p = Rounded(r, 6)) g.FillPath(b, p);
+            using (var b = new SolidBrush(en ? Color.FromArgb(225, 230, 238) : Color.FromArgb(110, 114, 122)))
+                g.DrawString(t, new Font("Segoe UI", 10.5f, FontStyle.Bold), b, new Rectangle(r.X, r.Y - 1, r.Width, r.Height),
+                    new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center });
+        }
+
+        private static GraphicsPath Rounded(Rectangle r, int rad)
+        {
+            var p = new GraphicsPath();
+            int d = Math.Min(rad * 2, Math.Min(r.Width, r.Height));
+            if (d <= 2) { p.AddRectangle(r); return p; }
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            return p;
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (!Enabled) return;
+            if (MinusRect.Contains(e.Location)) { _minusDown = true; Nudge(-Step); _repeat.Start(); }
+            else if (PlusRect.Contains(e.Location)) { _plusDown = true; Nudge(Step); _repeat.Start(); }
+            Invalidate();
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            _minusDown = _plusDown = false;
+            _repeat.Stop();
+            Invalidate();
+            base.OnMouseUp(e);
+        }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            _minusDown = _plusDown = false; _repeat.Stop();
+            Invalidate();
+            base.OnEnabledChanged(e);
+        }
+    }
+}

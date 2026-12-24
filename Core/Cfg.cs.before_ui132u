@@ -1,0 +1,232 @@
+// File: Core/Cfg.cs
+// Namespace: LDD
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text.Json;
+using System.Threading;
+using Timer = System.Threading.Timer;
+
+namespace LDD
+{
+    internal enum IslandMode { Floating, Hidden, Notch }
+    // 数值顺序不能改：0/1 沿用旧配置，2 由旧的 Glass 迁移到高斯模糊，3 新增。
+    internal enum IslandTheme { Black, Mica, Gaussian, XgfLow }
+
+    internal class Cfg
+    {
+        public int Version { get; set; } = 1;
+        public IslandMode Mode { get; set; } = IslandMode.Floating;
+        public IslandTheme Theme { get; set; } = IslandTheme.Gaussian;
+
+        public int Width { get; set; } = 360;
+        public int Height { get; set; } = 44;
+        public int OffsetX { get; set; } = 0;
+        public int OffsetY { get; set; } = 10;
+        public int NotchHeight { get; set; } = 32;
+
+        public bool Topmost { get; set; } = true;
+        public bool CaptureProtect { get; set; } = true;
+        public bool XgFlowCompat { get; set; } = true;
+        public bool AutoStart { get; set; } = false;
+        public bool HideOnFullscreen { get; set; } = false;
+
+        public int AnimMs { get; set; } = 180;
+        public int Bounce { get; set; } = 100;
+        public int ExpandHoldMs { get; set; } = 5000;
+        public int NotchHoldMs { get; set; } = 4000;
+        public int NotchExpandScale { get; set; } = 150;
+
+        public bool SpectrumOn { get; set; } = true;
+        public bool MusicAutoExpand { get; set; } = true;
+        public bool VolumeWidget { get; set; } = true;
+        public bool PerfWidget { get; set; } = true;
+        public bool NotifyOn { get; set; } = true;
+        public bool GameWidget { get; set; } = true;
+
+        public List<string> GameProcesses { get; set; } = new List<string>();
+        public bool GameBoost { get; set; } = true;
+        public bool CleanOnGame { get; set; } = true;
+        public bool BackgroundThrottle { get; set; } = false;
+        public bool BatteryUi { get; set; } = true;
+        public string PowerPlanGuid { get; set; } = "";
+        public bool PowerTurbo { get; set; } = false;
+
+        public Dictionary<string, int> NvSettings { get; set; } = new Dictionary<string, int>();
+        public int LogLevel { get; set; } = 2;
+        public string PresentMonPath { get; set; } = "";
+
+        /// <summary>
+        /// 配置边界收敛：外部改坏/旧版本遗留的越界值在加载时修正一次，
+        /// 避免 UI 直接拿到宽度 0、动画 0ms、非法枚举而进入异常分支。
+        /// </summary>
+        internal void Normalize()
+        {
+            if (Version < 1) Version = 1;
+            if (!Enum.IsDefined(typeof(IslandMode), Mode)) Mode = IslandMode.Floating;
+            if (!Enum.IsDefined(typeof(IslandTheme), Theme)) Theme = IslandTheme.Gaussian;
+            // 主题 2 原为“液态玻璃”，枚举值保留给高斯模糊，老配置无需迁移。
+            // XGF low 依赖本机 XG Flow；软件被卸载后配置自动退回高斯模糊。
+            if (Theme == IslandTheme.XgfLow && !ThemeSupport.HasXgFlow) Theme = IslandTheme.Gaussian;
+
+            Width = Clamp(Width, 240, 1200);
+            Height = Clamp(Height, 34, 220);
+            NotchHeight = Clamp(NotchHeight, 24, 140);
+            OffsetX = Clamp(OffsetX, -10000, 10000);
+            OffsetY = Clamp(OffsetY, -10000, 10000);
+            AnimMs = Clamp(AnimMs, 80, 600);
+            Bounce = Clamp(Bounce, 0, 300);
+            ExpandHoldMs = Clamp(ExpandHoldMs, 600, 60000);
+            NotchHoldMs = Clamp(NotchHoldMs, 600, 60000);
+            NotchExpandScale = Clamp(NotchExpandScale, 80, 320);
+            LogLevel = Clamp(LogLevel, 0, 2);
+
+            if (GameProcesses == null) GameProcesses = new List<string>();
+            for (int i = GameProcesses.Count - 1; i >= 0; i--)
+                if (string.IsNullOrWhiteSpace(GameProcesses[i])) GameProcesses.RemoveAt(i);
+            if (GameProcesses.Count > 64) GameProcesses.RemoveRange(64, GameProcesses.Count - 64);
+            if (NvSettings == null) NvSettings = new Dictionary<string, int>();
+            if (PresentMonPath == null) PresentMonPath = "";
+            if (PowerPlanGuid == null) PowerPlanGuid = "";
+        }
+
+        private static int Clamp(int v, int min, int max)
+        {
+            return v < min ? min : (v > max ? max : v);
+        }
+    }
+
+    internal static class CFG
+    {
+        private static Cfg _c;
+        private static readonly object _lock = new object();
+
+        public static string Dir
+        {
+            get
+            {
+                string d = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LDD");
+                if (!Directory.Exists(d)) Directory.CreateDirectory(d);
+                return d;
+            }
+        }
+
+        public static string PathFile => Path.Combine(Dir, "LDD.config.json");
+
+        public static Cfg C
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    if (_c == null) _c = Load();
+                    return _c;
+                }
+            }
+        }
+
+        public static Cfg Load()
+        {
+            Cfg c = null;
+            string source = PathFile;
+            try
+            {
+                if (File.Exists(PathFile)) c = ReadOne(PathFile);
+            }
+            catch (Exception ex)
+            {
+                Log.W("配置读取失败：" + ex.Message);
+                try { File.Copy(PathFile, PathFile + ".bad", true); } catch { }
+            }
+
+            // 主文件损坏时尝试上一次保存留下的 .bak，避免直接回默认把用户设置抹掉。
+            if (c == null)
+            {
+                string bak = PathFile + ".bak";
+                try
+                {
+                    if (File.Exists(bak))
+                    {
+                        c = ReadOne(bak);
+                        if (c != null) source = bak;
+                    }
+                }
+                catch (Exception ex) { Log.W("配置备份读取失败：" + ex.Message); }
+            }
+
+            if (c == null) c = new Cfg();
+            c.Normalize();
+            if (source != PathFile) Log.W("配置主文件不可用，已从备份恢复：" + source);
+            return c;
+        }
+
+        private static Cfg ReadOne(string file)
+        {
+            string json = File.ReadAllText(file);
+            var c = JsonSerializer.Deserialize<Cfg>(json, Options);
+            if (c == null) throw new InvalidDataException("配置内容为空");
+            return c;
+        }
+
+        public static void Save()
+        {
+            lock (_lock)
+            {
+                try
+                {
+                    var c = _c ?? new Cfg();
+                    c.Normalize();
+                    string json = JsonSerializer.Serialize(c, Options);
+                    string tmp = PathFile + ".tmp";
+                    string bak = PathFile + ".bak";
+                    File.WriteAllText(tmp, json);
+                    if (File.Exists(PathFile)) File.Replace(tmp, PathFile, bak);
+                    else File.Move(tmp, PathFile);
+                }
+                catch (Exception ex) { Log.E("配置保存失败：" + ex.Message); }
+            }
+        }
+
+        private static readonly Timer _saveDelay = new Timer(_ => Save(), null, Timeout.Infinite, Timeout.Infinite);
+
+        /// <summary>
+        /// UI 滑杆/复选框等连续修改使用防抖保存：350ms 内的多次改动合并成一次磁盘写，
+        /// 避免拖动滑杆时在 UI 线程反复同步写 JSON。
+        /// </summary>
+        public static void RequestSave()
+        {
+            try { _saveDelay.Change(350, Timeout.Infinite); }
+            catch { Save(); }
+        }
+
+        /// <summary>退出/重启前强制落盘，取消防抖延迟。</summary>
+        public static void Flush()
+        {
+            try { _saveDelay.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+            Save();
+        }
+
+        private static readonly JsonSerializerOptions Options = new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
+
+        public static void SaveSnapshot(string name, string json)
+        {
+            try { File.WriteAllText(Path.Combine(Dir, name), json); } catch { }
+        }
+
+        public static string ReadSnapshot(string name)
+        {
+            try { return File.Exists(Path.Combine(Dir, name)) ? File.ReadAllText(Path.Combine(Dir, name)) : null; }
+            catch { return null; }
+        }
+
+        public static void DropSnapshot(string name)
+        {
+            try { File.Delete(Path.Combine(Dir, name)); } catch { }
+        }
+    }
+}
+

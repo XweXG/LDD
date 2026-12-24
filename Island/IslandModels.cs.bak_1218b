@@ -1,0 +1,77 @@
+// File: Island/IslandModels.cs
+// Namespace: LDD
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+
+namespace LDD
+{
+    // UI 与后台线程之间传递的数据模型从 IslandForm 中拆出。
+    // 这些类型被 IPC、Notify/Game/Perf 模块共享，集中放在这里便于约束边界。
+    internal class NotifyItem
+    {
+        public string App = "";
+        public string Title = "";
+        public string Body = "";
+        public IntPtr Hwnd;
+        public DateTime Time = DateTime.Now;
+        public string Key = "";
+        // 手机互联消息用手机专属到达动画；PhoneConnect 表示“手机刚连上”的握手卡。
+        public bool Phone;
+        public bool PhoneConnect;
+        public string Brand = "";
+    }
+
+    internal class MediaItem
+    {
+        public string Title = "";
+        public string Artist = "";
+        public bool Playing;
+        public long PositionMs;
+        public long DurationMs;
+        public bool CanControl = true;
+    }
+
+    internal class PerfItem
+    {
+        public int Cpu = -1, Gpu = -1, Ram = -1, Battery = -1, Temp = -1;
+        public bool Ac = true;
+        public string Plan = "";
+    }
+
+    internal class GameItem
+    {
+        public string Name = "";
+        public int Fps = -1;
+        public bool FpsReady;
+    }
+
+    internal class AiTaskItem
+    {
+        public string Name = "";
+        public string Step = "";
+        public int Progress = -1;
+        public bool Done;
+    }
+
+    internal class AiItem
+    {
+        public string App = "";
+        public Bitmap Icon;
+        // working / done / idle。DSH 桥接会持续发送工作状态；
+        // 没有状态字段的旧问候仍按 idle 处理。
+        public string State = "idle";
+        public string Task = "";
+        public string StepText = "";
+        public int Progress = -1;
+        public int StepIndex;
+        public int StepTotal;
+        public List<AiTaskItem> Tasks = new List<AiTaskItem>();
+        // AI 软件是当前前台窗口时，卡片常驻到离开前台为止；Leaving 是从前台离开的通知。
+        public bool Foreground;
+        public bool Leaving;
+
+        public bool Working { get { return string.Equals(State, "working", StringComparison.OrdinalIgnoreCase); } }
+        public bool Done { get { return string.Equals(State, "done", StringComparison.OrdinalIgnoreCase); } }
+    }
+}

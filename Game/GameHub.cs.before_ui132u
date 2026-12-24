@@ -1,0 +1,396 @@
+// File: Game/GameHub.cs
+// Namespace: LDD
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+namespace LDD
+{
+    internal class GameWin
+    {
+        public IntPtr Hwnd;
+        public int Pid;
+        public string Process = "";
+        public string Exe = "";
+        public string Title = "";
+        public Bitmap Icon;
+    }
+
+    internal static class GameHub
+    {
+        private static readonly List<GameWin> _wins = new List<GameWin>();
+        private static readonly Dictionary<string, Bitmap> _icons = new Dictionary<string, Bitmap>();
+        private static volatile bool _running;
+        private static uint _selfPid = (uint)Process.GetCurrentProcess().Id;
+        private static string _lastGame = "";
+        private static int _lastFps = -1;
+        private static int _gameMiss = 0;
+        private static long _lastFullScan = 0;
+        private static readonly object _fpsLock = new object();
+        private static readonly HashSet<string> _shells = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "dwm", "csrss", "winlogon", "explorer", "taskmgr", "applicationframehost",
+            "shellexperiencehost", "startmenuexperiencehost", "searchhost", "textinputhost",
+            "widgetservice", "widgets", "runtimebroker", "lockapp", "logonui",
+            "xgworkshell", "xgflow", "xgsystemengine", "ldd"
+        };
+
+        public static IReadOnlyList<GameWin> Windows => _wins;
+
+        public static void Start()
+        {
+            Mods.Register("game", "游戏识别");
+            try
+            {
+                Refresh();
+                Mods.Set("game", MState.Ready);
+            }
+            catch (Exception ex)
+            {
+                Mods.Set("game", MState.Faulted, ex.Message);
+                return;
+            }
+            _running = true;
+            new Thread(Loop) { IsBackground = true, Name = "LDD-Game" }.Start();
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr h, out RECT r);
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT { public int L, T, R, B; }
+
+        public static void Refresh()
+        {
+            var found = new List<GameWin>();
+            Nat.EnumWindows((h, l) =>
+            {
+                try
+                {
+                    if (!Nat.IsWindowVisible(h)) return true;
+                    Nat.GetWindowThreadProcessId(h, out uint pid);
+                    if (pid == 0 || pid == _selfPid) return true;
+                    var sb = new StringBuilder(512);
+                    Nat.GetWindowText(h, sb, 512);
+                    string title = sb.ToString().Trim();
+                    if (title.Length < 2) return true;
+                    if (GetWindowRect(h, out var rc) == false) return true;
+                    if (rc.R - rc.L < 300 || rc.B - rc.T < 200) return true;
+                    if (rc.B - rc.T > 8000) return true;
+                    string cls = "";
+                    var cb = new StringBuilder(256); Nat.GetClassName(h, cb, 256); cls = cb.ToString();
+                    if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd") return true;
+
+                    Process p;
+                    try { p = Process.GetProcessById((int)pid); } catch { return true; }
+                    string name = p.ProcessName;
+                    if (name.Equals("explorer", StringComparison.OrdinalIgnoreCase)) return true;
+                    if (name.Equals("LDD", StringComparison.OrdinalIgnoreCase)) return true;
+                    // 系统壳/桌面合成器/本项目的壳层不是游戏；否则 dwm 重启、
+                    // 任务管理器或 XG SYSTEM ENGINE 会误占游戏卡。
+                    if (_shells.Contains(name)) return true;
+                    string exe = "";
+                    try { exe = p.MainModule?.FileName ?? ""; } catch { }
+                    if (exe.Length > 0 && exe.EndsWith("LDD.exe", StringComparison.OrdinalIgnoreCase)) return true;
+
+                    found.Add(new GameWin
+                    {
+                        Hwnd = h, Pid = (int)pid, Process = name, Exe = exe, Title = title,
+                        Icon = GetIcon(name, exe)
+                    });
+                }
+                catch { }
+                return true;
+            }, IntPtr.Zero);
+            found.Sort((a, b) => a.Process.CompareTo(b.Process));
+            _wins.Clear();
+            _wins.AddRange(found);
+            Log.I("窗口枚举：" + _wins.Count + " 个可选进程");
+        }
+
+        private static Bitmap GetIcon(string proc, string exe)
+        {
+            if (_icons.TryGetValue(proc, out var b) && b != null) return b;
+            Bitmap rounded = null;
+            try
+            {
+                Icon ico = null;
+                if (exe.Length > 0 && File.Exists(exe)) ico = Icon.ExtractAssociatedIcon(exe);
+                if (ico != null)
+                {
+                    int size = 32;
+                    using (var src = new Bitmap(size, size, PixelFormat.Format32bppArgb))
+                    using (var g = Graphics.FromImage(src))
+                    {
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.DrawIcon(ico, new Rectangle(0, 0, size, size));
+                        rounded = RoundCorners(src, 10);
+                    }
+                    ico.Dispose();
+                }
+            }
+            catch { }
+            _icons[proc] = rounded;
+            return rounded;
+        }
+
+        private static Bitmap RoundCorners(Bitmap src, int radius)
+        {
+            var bmp = new Bitmap(src.Width, src.Height, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var path = new GraphicsPath())
+                {
+                    int d = radius * 2;
+                    path.AddArc(0, 0, d, d, 180, 90);
+                    path.AddArc(src.Width - d, 0, d, d, 270, 90);
+                    path.AddArc(src.Width - d, src.Height - d, d, d, 0, 90);
+                    path.AddArc(0, src.Height - d, d, d, 90, 90);
+                    g.SetClip(path);
+                    g.DrawImage(src, 0, 0, src.Width, src.Height);
+                    g.ResetClip();
+                }
+            }
+            return bmp;
+        }
+
+        private static readonly string[] _neverGame =
+        {
+            "explorer", "ldd", "chrome", "msedge", "firefox", "opera", "brave", "vivaldi", "iexplore",
+            "code", "devenv", "notepad", "winword", "excel", "powerpnt", "wps", "acrobat",
+            "pwsh", "powershell", "windowsterminal", "cmd", "conhost",
+            "photoshop", "illustrator", "premiere", "aftereffects", "resolve", "vlc", "potplayer", "mpv",
+            "spotify", "discord", "teams", "zoom", "slack", "telegram", "wechat", "weixin", "qq", "tim",
+            "textinputhost", "doubao", "nvidia overlay", "nvidia share", "nvcontainer", "gamebar",
+            "gamebarftserver", "xboxgamebar", "shellExperienceHost".ToLowerInvariant(), "searchhost",
+            "startmenuexperiencehost", "lockapp", "taskmgr", "systemsettings", "applicationframehost",
+            // XG Work / XG Flow 壳层会铺满整屏，不能被当成游戏去显示帧率/开局清理。
+            "xgwork", "xgworkshell", "xgflow", "xg system engine", "xgsystemengine", "xg work", "xgw",
+            "explorer"
+        };
+
+        private static bool IsFullscreenGameWindow(IntPtr h, string proc)
+        {
+            try
+            {
+                string lp0 = (proc ?? "").ToLowerInvariant();
+                // XG Work 的壳层有 XGWorkShell、XGWorkShell.exe.350prev2 等多个副本名，
+                // 不能只做精确匹配，否则整屏壳层会被误判为游戏并触发“开局清理”。
+                if (lp0.StartsWith("xgwork") || lp0.StartsWith("xgflow") ||
+                    lp0.StartsWith("xgsystemengine") || lp0.StartsWith("xg system engine") ||
+                    lp0.StartsWith("xgworkshell"))
+                    return false;
+                foreach (var n in _neverGame)
+                    if (proc.Equals(n, StringComparison.OrdinalIgnoreCase)) return false;
+                if (!Nat.IsWindowVisible(h)) return false;
+                var mi = Nat.MonitorOfWork(h);
+                var mr = mi.rcMonitor;
+                if (mr.Right - mr.Left <= 0 || mr.Bottom - mr.Top <= 0) return false;
+                if (GetWindowRect(h, out var r) == false) return false;
+                int w = r.R - r.L, hh = r.B - r.T;
+                if (w < (mr.Right - mr.Left) * 0.92 || hh < (mr.Bottom - mr.Top) * 0.85) return false;
+                if (r.L > mr.Left + 24 || r.T > mr.Top + 24 || r.R < mr.Right - 24 || r.B < mr.Bottom - 24) return false;
+                int style = Nat.GetWindowLong(h, -16);
+                if ((style & 0x40000000) != 0) return false;           // WS_CHILD
+                int ex = Nat.GetWindowLong(h, Nat.GWL_EXSTYLE);
+                if ((ex & Nat.WS_EX_TOOLWINDOW) != 0) return false;      // 工具窗不是游戏
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static IntPtr FindFullscreenGame(out string proc)
+        {
+            IntPtr found = IntPtr.Zero;
+            string foundProc = "";
+            Nat.EnumWindows((h, l) =>
+            {
+                try
+                {
+                    if (!Nat.IsWindowVisible(h)) return true;
+                    Nat.GetWindowThreadProcessId(h, out uint pid);
+                    if (pid == 0 || pid == _selfPid) return true;
+                    string name = "";
+                    try { name = Process.GetProcessById((int)pid).ProcessName; } catch { return true; }
+                    if (!IsFullscreenGameWindow(h, name)) return true;
+                    found = h; foundProc = name;
+                    return false;
+                }
+                catch { return true; }
+            }, IntPtr.Zero);
+            proc = foundProc;
+            return found;
+        }
+
+        private static void Loop()
+        {
+            while (_running)
+            {
+                try
+                {
+                    var fg = GetForegroundWindow();
+                    Nat.GetWindowThreadProcessId(fg, out uint pid);
+                    string proc = "";
+                    try { proc = Process.GetProcessById((int)pid).ProcessName; } catch { }
+                    bool isGame = CFG.C.GameWidget &&
+                        (CFG.C.GameProcesses.Contains(proc) || IsFullscreenGameWindow(fg, proc));
+                    if (!isGame && CFG.C.GameWidget && Environment.TickCount64 - _lastFullScan >= 2000)
+                    {
+                        _lastFullScan = Environment.TickCount64;
+                        // 游戏窗口可能暂时不在前台（切到桌面/任务栏），只要整屏游戏窗口还在，就继续算游戏会话
+                        var gh = FindFullscreenGame(out string gp);
+                        if (gh != IntPtr.Zero)
+                        {
+                            fg = gh; proc = gp; isGame = true;
+                            Nat.GetWindowThreadProcessId(fg, out pid);
+                        }
+                    }
+                    if (isGame)
+                    {
+                        _gameMiss = 0;
+                        string name = proc;
+                        foreach (var w in _wins) if (w.Process == proc && w.Title.Length > 3) { name = w.Title; break; }
+                        // 非管理员 PresentMon 必然 access denied，直接跳过，避免每秒刷日志/起进程
+                        int fps = App.IsAdmin ? QueryFps((int)pid) : -1;
+                        lock (_fpsLock) { _lastFps = fps; }
+                        Mods.Raise("game", new GameItem { Name = name, Fps = fps, FpsReady = fps >= 0 });
+                        if (_lastGame != proc)
+                        {
+                            _lastGame = proc;
+                            Mods.Raise("launch", new GameItem { Name = name });
+                            if (CFG.C.CleanOnGame)
+                            {
+                                ThreadPool.QueueUserWorkItem(_ =>
+                                {
+                                    try
+                                    {
+                                        Thread.Sleep(1100);   // 先让小火箭飞一会儿，再开始清理
+                                        Mods.Raise("clean-start", new CleanStat { Note = "正在扫描后台进程", Done = false });
+                                        var st = MemClean.Run();
+                                        Mods.Raise("clean-done", st);
+                                    }
+                                    catch (Exception ex) { Log.W("开局清理内存失败：" + ex.Message); }
+                                });
+                            }
+                            if (CFG.C.GameBoost) PerfHub.BoostGames();
+                        }
+                    }
+                    else if (!string.IsNullOrEmpty(_lastGame))
+                    {
+                        _gameMiss++;
+                        // 连续 3 秒都没找到游戏窗口才结束会话，避免切桌面/任务栏导致反复触发清理
+                        if (_gameMiss >= 3)
+                        {
+                            _lastGame = "";
+                            _gameMiss = 0;
+                            Mods.Raise("game-end", null);
+                            PerfHub.UnboostGames();
+                        }
+                    }
+                }
+                catch (Exception ex) { Log.W("游戏循环异常：" + ex.Message); }
+                Thread.Sleep(1000);
+            }
+        }
+
+        // ---------- FPS ----------
+        private static string _pmCache;
+        private static string PresentMonPath()
+        {
+            if (!string.IsNullOrEmpty(CFG.C.PresentMonPath) && File.Exists(CFG.C.PresentMonPath)) return CFG.C.PresentMonPath;
+            if (_pmCache != null && File.Exists(_pmCache)) return _pmCache;
+            var local = Path.Combine(AppContext.BaseDirectory, "tools", "PresentMon.exe");
+            if (File.Exists(local)) return _pmCache = local;
+            try
+            {
+                var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LDD", "tools");
+                var exe = Path.Combine(dir, "PresentMon.exe");
+                if (File.Exists(exe) && new FileInfo(exe).Length > 500000) return _pmCache = exe;
+                Directory.CreateDirectory(dir);
+                using (var s = typeof(GameHub).Assembly.GetManifestResourceStream("LDD.PresentMon.exe"))
+                {
+                    if (s == null) return null;
+                    using (var f = File.Create(exe)) s.CopyTo(f);
+                }
+                Log.I("PresentMon 已释放：" + exe);
+                return _pmCache = exe;
+            }
+            catch (Exception ex) { Log.W("PresentMon 释放失败：" + ex.Message); return null; }
+        }
+
+        private static int QueryFps(int pid)
+        {
+            string exe = PresentMonPath();
+            if (exe == null) return -1;
+            try
+            {
+                var psi = new ProcessStartInfo(exe)
+                {
+                    UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true,
+                    Arguments = "--process_id " + pid + " --output_stdout --no_console_stats --timed 1 --terminate_after_timed"
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null) return -1;
+                    var so = p.StandardOutput.ReadToEnd();
+                    var se = p.StandardError.ReadToEnd();
+                    p.WaitForExit(2500);
+                    if (p.ExitCode != 0 && !string.IsNullOrEmpty(se)) Log.W("PresentMon: " + se.Split('\n')[0]);
+                    return ParseAvg(so);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.W("PresentMon 调用失败：" + ex.Message);
+                return -1;
+            }
+        }
+
+        private static int ParseAvg(string csv)
+        {
+            try
+            {
+                string[] lines = csv.Split('\n');
+                if (lines.Length < 2) return -1;
+                string header = lines[0];
+                string[] cols = header.Split(',');
+                int idx = Array.FindIndex(cols, c => c.Trim().Equals("msBetweenPresents", StringComparison.OrdinalIgnoreCase));
+                if (idx < 0) idx = Array.FindIndex(cols, c => c.Trim().Contains("msBetweenPresents"));
+                if (idx < 0) return -1;
+                double sum = 0; int n = 0;
+                for (int i = 1; i < lines.Length; i++)
+                {
+                    string line = lines[i].Trim();
+                    if (line.Length == 0) continue;
+                    string[] parts = line.Split(',');
+                    if (parts.Length <= idx) continue;
+                    if (double.TryParse(parts[idx], out double ms) && ms > 0.05 && ms < 500) { sum += ms; n++; }
+                }
+                if (n < 5) return -1;
+                double avg = sum / n;
+                return (int)Math.Round(1000.0 / avg);
+            }
+            catch { return -1; }
+        }
+
+        public static void Stop() { _running = false; }
+
+        public static string PmStatus()
+        {
+            string p = PresentMonPath();
+            return (p ?? "未找到") + "|admin=" + App.IsAdmin;
+        }
+
+        public static int ProbeFps(int pid) => QueryFps(pid);
+    }
+}
