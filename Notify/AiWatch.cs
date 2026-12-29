@@ -74,6 +74,9 @@ namespace LDD
             public bool HostBlocked;          // 域名不属于当前 AI 产品
             public string ScanScope = "";     // window / document
             public string Reject = "";        // 关键拒绝理由（诊断）
+            // ui221：豆包 Agent 任务结束头“已处理 X 分 Y 秒”+ 与状态行同排的具体步骤标题（如“明确白膜抠取要求”）
+            public bool DoubaoDoneHeader;
+            public string StatusDetail = "";
         }
 
         private sealed class Track
@@ -106,6 +109,7 @@ namespace LDD
             public string StateName = "idle";
             public string LastIconPath = "";
             public bool Foreground;
+            public int NoStatusTicks;
             // ui195：计时锚点、客户端计时与活性/候选闸
             public long TaskStartMono;
             public double AnchorSec = -1;
@@ -128,6 +132,9 @@ namespace LDD
             public string LastHost = "";
             public string LastReject = "";
             public string LastScope = "";
+            // ui221：任务开始时窗口里已经存在的旧“已处理…”摘要，防止把上一轮完成头当成本轮完成。
+            public string InitialFinalSummary = "";
+            public string LastStatusDetail = "";
         }
 
         private sealed class Item
@@ -242,6 +249,8 @@ namespace LDD
         private static System.Threading.Timer _timer;
         private static volatile bool _enabled = true;
         private static int _busy;
+        private static readonly object _probeGate = new object();
+        private static readonly Dictionary<string, long> _probeStarts = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         private static string _owner = "";
         private static long _lastLogAt;
 
@@ -301,6 +310,7 @@ namespace LDD
             public int Pid;
             public string Title = "";
             public string Proc = "";
+            public bool Foreground;
         }
 
         private static void RunTick()
@@ -325,6 +335,11 @@ namespace LDD
                 try
                 {
                     if (!IsWindowVisible(h)) return true;
+                    // ui221：被最小化的主窗（IsIconic）即使窗口矩形被移到 -21333 屏外也要保留，用来区分
+                    // “应用只是最小化/被隐藏”与“应用退出/关闭”，避免最小化豆包 3 拍就被误判完成；
+                    // 只过滤非最小化、完全位于显示器外的可见幽灵窗（如豆包离屏辅窗）。
+                    bool iconicNow = IsIconic(h);
+                    if (!iconicNow && MonitorFromWindow(h, 0) == IntPtr.Zero) return true;
                     uint pidU; GetWindowThreadProcessId(h, out pidU);
                     if (pidU == 0) return true;
                     int pid = (int)pidU;
@@ -344,7 +359,7 @@ namespace LDD
                     if (string.IsNullOrEmpty(app)) return true;
                     List<WinInfo> list;
                     if (!winsByApp.TryGetValue(app, out list)) { list = new List<WinInfo>(); winsByApp[app] = list; }
-                    if (list.Count < 4) list.Add(new WinInfo { Hwnd = h, Pid = pid, Title = title, Proc = proc });
+                    if (list.Count < 4) list.Add(new WinInfo { Hwnd = h, Pid = pid, Title = title, Proc = proc, Foreground = h == fgRoot });
                 }
                 catch { }
                 return true;
@@ -352,12 +367,17 @@ namespace LDD
 
             // 2) 采样各应用；前台 AI 优先。
             var samples = new Dictionary<string, Sample>(StringComparer.OrdinalIgnoreCase);
+            var skippedApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var hiddenApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var kv in winsByApp)
             {
                 bool fg = false;
-                for (int i = 0; i < kv.Value.Count; i++) if (kv.Value[i].Pid == fgPid) { fg = true; break; }
-                Sample s = ProbeAppSafe(kv.Key, kv.Value, fgPid);
+                for (int i = 0; i < kv.Value.Count; i++) if (kv.Value[i].Foreground) { fg = true; break; }
+                bool skipped;
+                Sample s = ProbeAppSafe(kv.Key, kv.Value, out skipped);
+                if (skipped) { skippedApps.Add(kv.Key); continue; }
                 if (s != null) samples[kv.Key] = s;
+                else if (HasHiddenMainWindow(kv.Value)) hiddenApps.Add(kv.Key);
                 Track tr;
                 lock (Gate) Tracks.TryGetValue(kv.Key, out tr);
                 if (tr != null) tr.Foreground = fg;
@@ -378,6 +398,10 @@ namespace LDD
             });
             foreach (var tg in order)
             {
+                // ui219：本轮扫描超时/进行中不当作“窗口消失”，保留原状态，避免一轮卡顿就把工作卡打完成或闪断。
+                if (skippedApps.Contains(tg.App)) continue;
+                // ui221：豆包主窗被最小化/被 DWM cloaked 时只是隐藏，不代表任务完成；保持工作态，恢复窗口后再取真实状态。
+                if (hiddenApps.Contains(tg.App)) { ApplyHidden(tg, now); continue; }
                 Sample s;
                 samples.TryGetValue(tg.App, out s);
                 Apply(tg, s, now);
@@ -410,10 +434,12 @@ namespace LDD
                 bool statusChanged = statusCore.Length > 0 && !string.Equals(statusCore, tr.LastStatusCore, StringComparison.Ordinal);
                 bool timerChanged = timerSig.Length > 0 && !string.Equals(timerSig, tr.LastTimerSig, StringComparison.Ordinal);
                 bool progressChanged = progNow >= 0 && progNow != tr.LastProgress;
-                bool freshNow = hasWindow && (s.StopBtn || bodyChanged || statusChanged || timerChanged || progressChanged);
+                bool freshNow = hasWindow && (s.StopBtn || bodyChanged || statusChanged || timerChanged || progressChanged || fpChanged);
                 bool hard = hasWindow && s.Working;
-                // 闸 3：已在 working 但既无停止按钮、又长时间没有任何文本/计时/进度变化 → 不再无限把静态状态行当活跃证据。
-                if (hard && tr.Working && !s.StopBtn && !freshNow && tr.LastHardAt > 0 && now - tr.LastHardAt > 9000)
+                // 闸 3：已在 working、但既没有停止按钮也没有状态行、又长时间没有任何文本/计时/进度变化 → 不再无限把残留信号当活跃证据。
+                // ui221：只要“正在思考/正在工作中”这类活跃状态行仍真实存在，就不得因正文暂时不跳而在 9s 后强行降级
+                //（豆包静默思考时正文不变，旧逻辑会在这里把仍显示“正在思考”的任务误判为完成）。
+                if (hard && tr.Working && string.IsNullOrWhiteSpace(s.StatusLine) && !s.StopBtn && !freshNow && tr.LastHardAt > 0 && now - tr.LastHardAt > 9000)
                     hard = false;
 
                 if (hard)
@@ -451,11 +477,12 @@ namespace LDD
 
                         // 闸 3 候选期：没有停止按钮的纯状态行，至少连续两帧里出现计时推进/文本变化/正文增长/进度变化之一，
                         // 否则视为旧消息/静态标签，不进入 working。
+                        // ui221：候选比较改用整窗文本指纹（含豆包“明确白膜抠取要求”这类短步骤标题），短步骤跳动也算新鲜。
                         if (tr.CandidateHits == 0 || now - tr.CandidateSince > 7000)
                         {
                             tr.LastCandidateStatus = statusCore;
                             tr.LastCandidateTimer = timerSig;
-                            tr.LastCandidateBody = s.FpBody ?? "";
+                            tr.LastCandidateBody = s.Fingerprint ?? "";
                             tr.LastCandidateProgress = progNow;
                             tr.CandidateHits = 1;
                             tr.CandidateFresh = s.StopBtn;
@@ -465,12 +492,12 @@ namespace LDD
                         {
                             bool cChanged = (statusCore.Length > 0 && !string.Equals(statusCore, tr.LastCandidateStatus, StringComparison.Ordinal))
                                 || (timerSig.Length > 0 && !string.Equals(timerSig, tr.LastCandidateTimer, StringComparison.Ordinal))
-                                || (!string.IsNullOrEmpty(s.FpBody) && !string.Equals(s.FpBody, tr.LastCandidateBody, StringComparison.Ordinal))
+                                || (!string.IsNullOrEmpty(s.Fingerprint) && !string.Equals(s.Fingerprint, tr.LastCandidateBody, StringComparison.Ordinal))
                                 || (progNow >= 0 && progNow != tr.LastCandidateProgress);
                             if (s.StopBtn || cChanged) tr.CandidateFresh = true;
                             if (statusCore.Length > 0) tr.LastCandidateStatus = statusCore;
                             if (timerSig.Length > 0) tr.LastCandidateTimer = timerSig;
-                            if (!string.IsNullOrEmpty(s.FpBody)) tr.LastCandidateBody = s.FpBody;
+                            if (!string.IsNullOrEmpty(s.Fingerprint)) tr.LastCandidateBody = s.Fingerprint;
                             tr.LastCandidateProgress = progNow;
                         }
                         if (tr.Hits < 2) { tr.StateName = s.StopBtn ? "sampling" : "candidate"; return; }
@@ -491,7 +518,10 @@ namespace LDD
                         tr.LastStepTotal = s.StepTotal;
                         tr.LastTimerSec = s.SummarySec;
                         tr.LastPhase = ResolveHardPhase(s, null);
+                        tr.NoStatusTicks = string.IsNullOrWhiteSpace(s.StatusLine) ? 1 : 0;
                         tr.PhaseBase = BaseOfHard(s, tr.LastPhase);
+                        if (!string.IsNullOrEmpty(s.StatusDetail) && tr.PhaseBase.IndexOf(s.StatusDetail, StringComparison.Ordinal) < 0)
+                            tr.PhaseBase = Clip(tr.PhaseBase + " · " + s.StatusDetail, 40);
                         tr.LastStepBase = s.Step ?? "";
                         tr.PhaseStart = now;
                         tr.PhaseCount = 1;
@@ -510,6 +540,8 @@ namespace LDD
                         tr.FinalElapsedSec = -1;
                         tr.LastStatusCore = statusCore;
                         tr.LastTimerSig = timerSig;
+                        tr.InitialFinalSummary = s.DoubaoDoneHeader ? (s.Summary ?? "") : "";
+                        tr.LastStatusDetail = s.StatusDetail ?? "";
                         tr.CandidateHits = 0;
                         tr.CandidateFresh = false;
                         tr.LastStateChangeAt = now;
@@ -528,15 +560,23 @@ namespace LDD
                         int p = s.Progress;
                         if (p >= 0 && tr.LastProgress >= 0) p = Math.Max(p, tr.LastProgress);
                         else if (p < 0) p = tr.LastProgress;
-                        string task = string.IsNullOrEmpty(s.Task) ? tr.LastTask : s.Task;
+                        // ui219：任务名在一轮任务内锁定，窗口标题/会话列表切换不再把任务名改来改去；仅首帧为空时允许补填。
+                        string task = tr.LastTask;
+                        if (task.Length == 0 && !string.IsNullOrEmpty(s.Task)) task = s.Task;
                         int si = s.StepIndex > 0 ? s.StepIndex : tr.LastStepIndex;
                         int st = s.StepTotal > 0 ? s.StepTotal : tr.LastStepTotal;
 
+                        // ui219：状态行消失的持续节拍。短促抖动（1~2 拍）不立即改阶段，避免“搜索→思考”闪跳误报。
+                        if (!string.IsNullOrWhiteSpace(s.StatusLine)) tr.NoStatusTicks = 0;
+                        else if (s.StopBtn) tr.NoStatusTicks++;
                         string phase = ResolveHardPhase(s, tr);
                         string baseText = BaseOfHard(s, phase);
+                        if (!string.IsNullOrEmpty(s.StatusDetail) && baseText.IndexOf(s.StatusDetail, StringComparison.Ordinal) < 0)
+                            baseText = Clip(baseText + " · " + s.StatusDetail, 40);
                         if (s.StatusNy >= 0) tr.LastStatusNy = s.StatusNy;
                         if (s.StepNy >= 0) tr.LastStepNy = s.StepNy;
-                        if (s.StopBtn || bodyChanged || statusChanged || timerChanged || progressChanged) tr.LastHardAt = now;
+                        tr.LastStatusDetail = s.StatusDetail ?? "";
+                        if (s.StopBtn || bodyChanged || statusChanged || timerChanged || progressChanged || fpChanged) tr.LastHardAt = now;
                         if (statusCore.Length > 0) tr.LastStatusCore = statusCore;
                         if (timerSig.Length > 0) tr.LastTimerSig = timerSig;
                         if (s.SummarySec >= 0) tr.FinalSrcSec = s.SummarySec;
@@ -571,10 +611,17 @@ namespace LDD
                     else
                     {
                         bool finishNow = false;
+                        if (s.SummarySec >= 0) tr.FinalSrcSec = s.SummarySec;
                         // 明确完成行：需连续两次（期间文本不再变化）才收尾，避免流式输出中把普通“完成”字样当结束。
                         bool completeUsable = s.Complete;
+                        // ui221：豆包 Agent 任务真实结束时会把“正在思考/正在工作中”换成“已处理 X 分 Y 秒”完成头；
+                        // 同一行同时是可用的最终用时。任务开始时已存在的旧完成头记在 InitialFinalSummary，不重复使用。
+                        bool doneHeader = s.DoubaoDoneHeader && s.SummarySec >= 0
+                            && !string.Equals(s.Summary ?? "", tr.InitialFinalSummary ?? "", StringComparison.Ordinal)
+                            && (s.CompleteNy < 0 || tr.LastStatusNy < 0.45 || s.CompleteNy >= tr.LastStatusNy - 0.15);
+                        if (doneHeader) completeUsable = true;
                         // 完成行如果明显高于刚才活跃状态/步骤所在区域，多半是旧消息里的“已完成”字样，忽略。
-                        if (completeUsable && s.CompleteNy >= 0 && tr.LastStatusNy >= 0.45 && s.CompleteNy < tr.LastStatusNy - 0.15)
+                        if (completeUsable && !doneHeader && s.CompleteNy >= 0 && tr.LastStatusNy >= 0.45 && s.CompleteNy < tr.LastStatusNy - 0.15)
                             completeUsable = false;
                         if (completeUsable)
                         {
@@ -602,14 +649,17 @@ namespace LDD
                             if (idleMs <= grace)
                             {
                                 // 状态行暂时消失（例如搜索结束、模型转入下一轮推理）：继续推进而不是判完成。
-                                string phase = InferGracePhase(s, tr);
+                                tr.NoStatusTicks++;
+                                string phase = InferGracePhase(s, tr, tr.NoStatusTicks);
                                 string baseText = BaseOfGrace(s, phase);
                                 UpdatePhase(tr, phase, baseText, now, tg.App, s, true);
                                 bool timingChanged = UpdateTiming(tr, s, now);
                                 string step = ComposeStep(tr, now);
-                                if (step != tr.LastStep || (s.Task ?? "") != tr.LastTask || timingChanged)
+                                string gtask = tr.LastTask;
+                                if (gtask.Length == 0 && !string.IsNullOrEmpty(s.Task)) gtask = s.Task;
+                                if (step != tr.LastStep || gtask != tr.LastTask || timingChanged)
                                 {
-                                    tr.LastTask = string.IsNullOrEmpty(s.Task) ? tr.LastTask : s.Task;
+                                    tr.LastTask = gtask;
                                     tr.LastStep = step;
                                     raises = new List<AiItem>();
                                     raises.Add(Build(tg, "working", tr.LastTask, step, tr.LastProgress, tr.LastStepIndex, tr.LastStepTotal, 9000, tr.LastPhase, tr.LastIconPath, tr, now));
@@ -643,6 +693,8 @@ namespace LDD
                     tr.LastStepIndex = 0;
                     tr.LastStepTotal = 0;
                     tr.LastTask = "";
+                    tr.InitialFinalSummary = "";
+                    tr.LastStatusDetail = "";
                     if (fpChanged && !string.IsNullOrEmpty(s.Fingerprint)) tr.LastFingerprint = s.Fingerprint;
                     if (hasWindow && s != null)
                     {
@@ -653,6 +705,15 @@ namespace LDD
                         if (!string.IsNullOrEmpty(s.Reject)) tr.LastReject = s.Reject;
                     }
                     tr.StateName = s != null && s.HostBlocked ? "hostBlocked" : "idle";
+                }
+                // ui219：工作中心跳——即使阶段/进度/文案都没变，也每 2.4s 重报一次（ttl=9s），
+                // 防止长思考/长生成时 IslandForm 因 9000ms 收不到上报而把仍在进行的工作卡自动收起。
+                if (tr.Working && raises == null && now - tr.LastEmitAt >= 2400)
+                {
+                    string hstep = ComposeStep(tr, now);
+                    raises = new List<AiItem>();
+                    raises.Add(Build(tg, "working", tr.LastTask, hstep, tr.LastProgress, tr.LastStepIndex, tr.LastStepTotal, 9000, tr.LastPhase, tr.LastIconPath, tr, now));
+                    tr.LastEmitAt = now;
                 }
             }
             if (raises != null)
@@ -761,7 +822,9 @@ namespace LDD
                     || n.IndexOf("响应", StringComparison.Ordinal) >= 0 || n.IndexOf("输出", StringComparison.Ordinal) >= 0;
                 if (genericStop)
                 {
-                    if (last == "search" || last == "read" || last == "analyze") return "think";
+                    // ui219：状态行短暂消失不立刻把搜索/阅读/分析改成“思考”；需连续 ≥3 拍（约 2.7s）仍无状态行才推断为思考。
+                    if (last == "search" || last == "read" || last == "analyze")
+                        return (tr != null && tr.NoStatusTicks >= 3) ? "think" : last;
                     if (last.Length > 0) return last;
                     return "generate";
                 }
@@ -838,7 +901,7 @@ namespace LDD
             return DefaultBase(phase);
         }
 
-        private static string InferGracePhase(Sample s, Track tr)
+        private static string InferGracePhase(Sample s, Track tr, int noStatusTicks)
         {
             if (s != null)
             {
@@ -848,8 +911,11 @@ namespace LDD
                 if (s.ThoughtDone) return "think";
             }
             string last = tr.LastPhase ?? "";
-            if (last == "search" || last == "read" || last == "analyze" || last.Length == 0) return "think";
-            return last; // think / generate / execute / work 保持
+            // ui219：没有新证据时先保持现阶段的步骤文案；只有连续 ≥4 拍（约 3.6s）都没有状态行，
+            // 才把“搜索/阅读/分析”平滑推进到“深入思考”。单纯扫描抖动/状态行延迟不再制造假阶段切换。
+            if (last == "search" || last == "read" || last == "analyze")
+                return noStatusTicks >= 4 ? "think" : last;
+            return last.Length > 0 ? last : "work";
         }
 
         private static string BaseOfGrace(Sample s, string phase)
@@ -1030,15 +1096,29 @@ namespace LDD
 
         // ---------- 窗口采样 ----------
 
-        private static Sample ProbeAppSafe(string app, List<WinInfo> wins, int fgPid)
+        private static Sample ProbeAppSafe(string app, List<WinInfo> wins, out bool skipped)
         {
+            skipped = false;
             Sample result = null;
+            // ui219：同一应用同一时刻只允许一个 UIA 探测线程在跑（按应用隔离，不拖累其它 AI）。
+            // 上一轮卡死时不再堆叠新线程，本轮直接跳过并保留原状态（不再把超时当“窗口消失”）。
+            long nowMs = Environment.TickCount64;
+            lock (_probeGate)
+            {
+                long prev;
+                if (_probeStarts.TryGetValue(app ?? "", out prev) && nowMs - prev < 12000)
+                {
+                    skipped = true;
+                    return null;
+                }
+                _probeStarts[app ?? ""] = nowMs;
+            }
             var th = new Thread(() =>
             {
                 try
                 {
                     if (wins == null || wins.Count == 0) return;
-                    // ui194：本地按“主窗优先、面积降序、前台优先”排序，逐窗独立取证，不再把所有窗口文本混在一起。
+                    // ui219：主窗优先、同为主窗时“真正的前台窗口”优先（不再按整个进程判前台）、再按面积降序。
                     var ordered = new List<WinInfo>(wins);
                     ordered.Sort((a, b) =>
                     {
@@ -1047,9 +1127,9 @@ namespace LDD
                         int wa = ha ? ra.Right - ra.Left : 0, hga = ha ? ra.Bottom - ra.Top : 0;
                         int wb = hb ? rb.Right - rb.Left : 0, hgb = hb ? rb.Bottom - rb.Top : 0;
                         bool ma = IsMainWindowSize(wa, hga), mb = IsMainWindowSize(wb, hgb);
-                        if (ma != mb) return ma ? -1 : 1;
-                        bool fa = a.Pid == fgPid, fb = b.Pid == fgPid;
-                        if (fa != fb) return fa ? -1 : 1;
+                        int sa = (ma ? 2 : 0) + (a.Foreground ? 1 : 0);
+                        int sb = (mb ? 2 : 0) + (b.Foreground ? 1 : 0);
+                        if (sa != sb) return sb.CompareTo(sa);
                         long aa = (long)wa * hga, ab = (long)wb * hgb;
                         return ab.CompareTo(aa);
                     });
@@ -1062,17 +1142,21 @@ namespace LDD
                     {
                         var w = ordered[wi];
                         if (w.Hwnd == IntPtr.Zero || IsIconic(w.Hwnd)) continue;
+                        if (MonitorFromWindow(w.Hwnd, 0) == IntPtr.Zero) continue;   // 离屏幽灵窗不采样
+                        if (IsWindowCloaked(w.Hwnd)) continue;                       // ui221：DWM 隐藏（最小化/切虚拟桌面）不采样
                         RECT wr; if (!GetWindowRect(w.Hwnd, out wr)) continue;
                         int ww = wr.Right - wr.Left, wh = wr.Bottom - wr.Top;
                         if (ww < 160 || wh < 100) continue;
                         bool main = IsMainWindowSize(ww, wh);
-                        bool fg = w.Pid == fgPid;
+                        bool fg = w.Foreground;
                         // 后台小窗/浮层/提示框不采样；前台同进程的浮窗（如豆包桌面操作状态条）仍保留，
                         // 但只允许 1 个，防止历史提示/自动补全窗口混入。
                         if (!main && !fg) continue;
                         // 小窗还必须自带该 AI 的标题（如“豆包 - 桌面操作”）；无标题的 tooltip/自动补全/通知窗一律不采样。
                         if (!main && !WindowTitleAuthorizedAux(w.Title, app)) continue;
-                        if (main && mainScanned >= 2) continue;
+                        // ui219：同应用只采信 1 个主窗（前台优先）。同时开着多个对话窗时不再两个窗混采，
+                        // 杜绝 A 窗的正文状态配 B 窗的标题、任务名一秒一跳的问题。
+                        if (main && mainScanned >= 1) continue;
                         if (!main && auxScanned >= 1) continue;
                         if (main) mainScanned++; else auxScanned++;
 
@@ -1087,8 +1171,8 @@ namespace LDD
                         }
                         catch { }
                         string fp = fpHash.ToString("x16") + ":" + fpChars + ":" + fpLong;
+                        // 只用当前窗口自己的标题，绝不从同进程其它窗口借标题（否则会把另一个会话名当成本窗口任务）。
                         string title = CleanTitle(w.Title, app);
-                        if (title.Length == 0) title = CleanTitle(PickTitle(wins, app), app);
                         Sample one = Analyze(items, bp, title, app, fp);
                         if (one == null) continue;
                         one.FpBody = bodyHash.ToString("x16") + ":" + bodyChars;
@@ -1123,16 +1207,16 @@ namespace LDD
                         if (main && one.Working) break;
                     }
                     result = bestWorking ?? mainBase;
-                    if (result == null && HasVisibleMainWindow(wins))
-                        result = new Sample { Task = CleanTitle(PickTitle(wins, app), app) };
                 }
                 catch { result = null; }
+                finally { lock (_probeGate) _probeStarts.Remove(app ?? ""); }
             });
             th.IsBackground = true;
             th.Name = "AiWatch.UIA";
             th.Start();
-            if (th.Join(1800)) return result;
-            LogThrottled("UIA 扫描超时（" + app + "），本 Tick 跳过");
+            if (th.Join(2500)) return result;
+            skipped = true;
+            LogThrottled("UIA 扫描超时（" + app + "），本 Tick 跳过并保留原状态");
             return null;
         }
 
@@ -1167,6 +1251,61 @@ namespace LDD
                 if (IsMainWindowSize(r.Right - r.Left, r.Bottom - r.Top)) return true;
             }
             return false;
+        }
+
+        // ui221：主窗只是最小化/被 DWM 隐藏（不是退出）。空标题的离屏幽灵窗不算隐藏主窗，否则关窗到托盘后永远收不了尾。
+        private static bool HasHiddenMainWindow(List<WinInfo> wins)
+        {
+            if (wins == null) return false;
+            for (int i = 0; i < wins.Count; i++)
+            {
+                var w = wins[i];
+                if (w.Hwnd == IntPtr.Zero) continue;
+                if (string.IsNullOrWhiteSpace(w.Title)) continue;
+                if (IsIconic(w.Hwnd) || IsWindowCloaked(w.Hwnd)) return true;
+            }
+            return false;
+        }
+
+        private static bool IsWindowCloaked(IntPtr hWnd)
+        {
+            try
+            {
+                int cloaked = 0;
+                if (DwmGetWindowAttribute(hWnd, 14, out cloaked, 4) == 0) return cloaked != 0;
+            }
+            catch { }
+            return false;
+        }
+
+        // ui221：窗口被最小化/隐藏时保持当前工作状态并继续心跳（不再 3 拍判“已完成”）；恢复窗口后由真实状态决定收尾或继续。
+        private static void ApplyHidden(Target tg, long now)
+        {
+            List<AiItem> raises = null;
+            lock (Gate)
+            {
+                Track tr;
+                if (!Tracks.TryGetValue(tg.App, out tr)) return;
+                if (!tr.Working) return;
+                tr.Miss = 0;
+                tr.CompleteHits = 0;
+                tr.StateName = "working(hidden)";
+                if (now - tr.LastEmitAt >= 2400)
+                {
+                    string step = ComposeStep(tr, now);
+                    tr.LastStep = step;
+                    raises = new List<AiItem>();
+                    raises.Add(Build(tg, "working", tr.LastTask, step, tr.LastProgress, tr.LastStepIndex, tr.LastStepTotal, 9000, tr.LastPhase, tr.LastIconPath, tr, now));
+                    tr.LastEmitAt = now;
+                }
+            }
+            if (raises != null)
+            {
+                foreach (var it in raises)
+                {
+                    try { Mods.Raise("ai", it); } catch (Exception ex) { Log.W("AiWatch 派发失败：" + ex.Message); }
+                }
+            }
         }
 
         private static readonly HashSet<string> ChromeTexts = new HashSet<string>(StringComparer.Ordinal)
@@ -1709,13 +1848,13 @@ namespace LDD
         private static readonly Regex StatusCnRx = new Regex(
             @"^((正在)?(深度|深入)?思考中|思索中|正在思索|推理中|正在推理|推演中|正在推演|复盘中|正在构思|构思中|" +
             @"搜索中|检索中|查询中|正在查询|阅读中|正在阅读|浏览中|正在浏览|分析中|正在分析|整理中|正在整理|汇总中|正在汇总|归纳中|正在归纳|" +
-            @"生成中|正在生成|执行中|正在执行|运行中|正在运行|处理中|正在处理|规划中|正在规划|任务执行中|执行任务中|正在压缩上下文|" +
+            @"生成中|正在生成|执行中|正在执行|运行中|正在运行|处理中|正在处理|规划中|正在规划|任务执行中|执行任务中|正在压缩上下文|正在工作中|工作中|" +
             @"正在检索|正在查资料|正在查找资料|正在查找|正在搜索|正在联网搜索|正在搜索网页|正在深入搜索|深度搜索中|联网搜索中|正在浏览网页|正在阅读网页|正在打开网页|正在分析资料|正在理解|正在解析|正在消化|" +
             @"正在整合信息|正在处理搜索结果|正在总结|正在比较|正在评估|正在校验|正在审核|正在审查|正在验证|正在撰写|撰写中|正在编写|正在编写代码|正在写作|写作中|正在输出|正在回答|正在响应|正在润色|正在排版|正在组织语言|" +
             @"正在调用工具|调用工具中|正在调用|正在操作电脑|正在操作|正在检查|正在修复|正在调试|正在测试|正在编译|正在部署|正在安装|正在下载|正在上传|正在加载|正在等待|等待中|正在等待工具|正在等待响应|正在同步|正在准备|正在初始化|正在连接|正在尝试|正在优化|正在重构|正在构建|正在创建|正在生成回答|正在生成内容|" +
             @"思考中|推理中|分析中)[.。…\s]*$|" +
             @"^豆包正在(思考|操作电脑|执行|搜索|推理|分析|生成)[^，。,.!?！？]{0,10}[.。…\s]*$|" +
-            @"^正在(搜索网页|搜索|深入搜索|深度搜索|联网搜索|联网|分析|深入分析|推理|深度思考|思考|生成|生成回答|回答|响应|撰写|写作|编写|编写代码|执行|运行|操作电脑|操作|读取|查看|编辑|润色|整理|检索|查找|浏览|浏览网页|规划|处理|总结|归纳|汇总|整合|比较|评估|验证|调用工具|调用|压缩上下文|翻译)[^，。,.!?！？;；]{0,14}[.。…\s]*$",
+            @"^正在(搜索网页|搜索|深入搜索|深度搜索|联网搜索|联网|分析|深入分析|推理|深度思考|思考|工作|生成|生成回答|回答|响应|撰写|写作|编写|编写代码|执行|运行|操作电脑|操作|读取|查看|编辑|润色|整理|检索|查找|浏览|浏览网页|规划|处理|总结|归纳|汇总|整合|比较|评估|验证|调用工具|调用|压缩上下文|翻译)[^，。,.!?！？;；]{0,14}[.。…\s]*$",
             RegexOptions.Compiled);
 
         private static readonly Regex StatusEnRx = new Regex(
@@ -1750,6 +1889,8 @@ namespace LDD
         private static readonly Regex FinalSummaryRx = new Regex(
             @"^(?:已|已经)?(?:(?:深度|深入)思考|思考)\s*[（(]?\s*(?:用时|耗时|共用了?|用了)?\s*[:：]?\s*(?<d>" + DurationPat + @")\s*[)）]?\s*$|" +
             @"^(?:用时|耗时)\s*[:：]?\s*(?<d>" + DurationPat + @")\s*$|" +
+            // ui221：豆包 Agent 任务完成头“已处理 18 分 11 秒”
+            @"^已处理\s*(?<d>" + DurationPat + @")\s*$|" +
             @"^(?:Thought|Worked|Reasoned|Searched|Ran)\s+for\s+(?<d>" + DurationPat + @")(?:\s+.*)?$",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
@@ -1855,6 +1996,9 @@ namespace LDD
             string liveTimerText = "";
             double liveTimerSec = -1;
             string timerPhase = "";
+            bool doubaoDoneHeader = false;
+            string statusDetail = "";
+            var detailCandidates = new List<Item>();
 
             for (int i = 0; i < items.Count; i++)
             {
@@ -1888,6 +2032,8 @@ namespace LDD
                             summary = s;
                             if (fsec >= 0) summarySec = (int)Math.Round(fsec);
                             thoughtDone = true;
+                            // ui221：豆包 Agent 完成头“已处理 18 分 11 秒”（与“已深度思考（用时…）”区分，单独交给状态机核查新旧）
+                            if (s.StartsWith("已处理", StringComparison.Ordinal)) { doubaoDoneHeader = true; completeNy = it.Ny; }
                         }
                     }
                     if (!isSummary)
@@ -1984,6 +2130,29 @@ namespace LDD
                         textPct = pv; textPctY = it.Ny;
                     }
                 }
+                if (s.Length >= 2 && s.Length <= 24 && it.Ny >= 0.25 && it.Ny <= 0.96) detailCandidates.Add(it);
+            }
+            // ui221：豆包 Agent 在“正在思考/正在工作中”右侧同一排显示当前具体动作（如“明确白膜抠取要求”“执行菜单操作并截图”）。
+            // 只取与状态行同一视觉横带、无句末标点/数字的短文本作为步骤副标题，避免把正文/时间戳当步骤。
+            if (status.Length > 0 && string.Equals(app, "豆包", StringComparison.OrdinalIgnoreCase) && statusNy >= 0)
+            {
+                string normStatus = NormalizeStatus(status);
+                double bestDy = 0.045;
+                for (int di = 0; di < detailCandidates.Count; di++)
+                {
+                    var dc = detailCandidates[di];
+                    string dt = (dc.Text ?? "").Trim();
+                    if (dt.Length < 2 || dt.Length > 24) continue;
+                    if (dt == status || dt == normStatus || dt == summary || dt == completeText || dt == refInfo || dt == stepLine) continue;
+                    if (StatusCnRx.IsMatch(dt) || StatusEnRx.IsMatch(dt) || ThoughtDoneRx.IsMatch(dt) || CompletionRx.IsMatch(dt)) continue;
+                    if (dt.IndexOfAny(new[] { '。', '！', '？', '!', '?', '，', ',', '；', ';', '：', ':' }) >= 0) continue;
+                    if (Regex.IsMatch(dt, @"\d")) continue;
+                    if (dt.StartsWith("已", StringComparison.Ordinal) || dt.StartsWith("正在", StringComparison.Ordinal)
+                        || dt.IndexOf("用时", StringComparison.Ordinal) >= 0 || dt.IndexOf("耗时", StringComparison.Ordinal) >= 0
+                        || dt.IndexOf("秒", StringComparison.Ordinal) >= 0) continue;
+                    double dy = Math.Abs(dc.Ny - statusNy);
+                    if (dy <= bestDy) { bestDy = dy; statusDetail = dt; }
+                }
             }
             if (pct < 0 && textPct >= 0) pct = textPct;
 
@@ -2033,6 +2202,8 @@ namespace LDD
             sample.StopName = stopName;
             sample.Step = Clip(step, 40);
             sample.StatusLine = status ?? "";
+            sample.StatusDetail = Clip(statusDetail, 24);
+            sample.DoubaoDoneHeader = doubaoDoneHeader;
             sample.Phase = phase;
             sample.Progress = pct;
             sample.StepIndex = stepN;
@@ -2057,6 +2228,8 @@ namespace LDD
             if (refInfo.Length > 0) raw.Append("ref:").Append(refInfo).Append(' ');
             if (thoughtDone) raw.Append("thoughtDone ");
             if (complete) raw.Append("complete:").Append(completeText).Append(' ');
+            if (doubaoDoneHeader) raw.Append("doneHeader ");
+            if (statusDetail.Length > 0) raw.Append("detail:").Append(statusDetail).Append(' ');
             if (stepLine.Length > 0) raw.Append("step:").Append(stepLine);
             sample.Raw = raw.ToString().Trim();
             return sample;
@@ -2272,6 +2445,7 @@ namespace LDD
                 try
                 {
                     if (!IsWindowVisible(h)) return true;
+                    if (MonitorFromWindow(h, 0) == IntPtr.Zero) return true;
                     uint pidU; GetWindowThreadProcessId(h, out pidU);
                     if (pidU == 0) return true;
                     int pid = (int)pidU;
@@ -2290,7 +2464,7 @@ namespace LDD
                     if (string.IsNullOrEmpty(app)) return true;
                     List<WinInfo> list;
                     if (!winsByApp.TryGetValue(app, out list)) { list = new List<WinInfo>(); winsByApp[app] = list; }
-                    if (list.Count < 4) list.Add(new WinInfo { Hwnd = h, Pid = pid, Title = tb.ToString(), Proc = proc });
+                    if (list.Count < 4) list.Add(new WinInfo { Hwnd = h, Pid = pid, Title = tb.ToString(), Proc = proc, Foreground = h == fgRootScan });
                 }
                 catch { }
                 return true;
@@ -2298,9 +2472,11 @@ namespace LDD
             if (winsByApp.Count == 0) { sb.Append(" 未发现可见 AI 窗口"); return sb.ToString(); }
             foreach (var kv in winsByApp)
             {
-                Sample s = ProbeAppSafe(kv.Key, kv.Value, fgPidScan);
+                bool skipScan;
+                Sample s = ProbeAppSafe(kv.Key, kv.Value, out skipScan);
                 sb.Append(" | ").Append(kv.Key).Append("(").Append(kv.Value.Count).Append("窗): ");
-                if (s == null) sb.Append("扫描超时/无窗口");
+                if (skipScan) sb.Append("扫描超时/进行中（本轮跳过，保留原状态）");
+                else if (s == null) sb.Append("无可见主窗/扫描失败");
                 else if (!s.Working)
                 {
                     sb.Append("无思考/执行信号");
@@ -2343,6 +2519,8 @@ namespace LDD
         [DllImport("user32.dll")]
         private static extern bool IsWindowVisible(IntPtr hWnd);
         [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint dwFlags);
+        [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
         [DllImport("user32.dll")]
         private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
@@ -2350,6 +2528,8 @@ namespace LDD
         private static extern bool IsIconic(IntPtr hWnd);
         [DllImport("user32.dll")]
         private static extern uint GetDpiForWindow(IntPtr hWnd);
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int pvAttr, int cbAttr);
         [StructLayout(LayoutKind.Sequential)]
         private struct RECT { public int Left, Top, Right, Bottom; }
         [StructLayout(LayoutKind.Sequential)]

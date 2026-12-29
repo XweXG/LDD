@@ -30,12 +30,12 @@ namespace LDD
         private static readonly string[] Pages =
         {
             "常规", "音乐", "小组件", "设备连接", "插件", "游戏监控", "动画参数",
-            "性能调度", "显卡优化", "高级调试", "关于"
+            "性能调度", "显卡优化", "高级调试", "关于", "紧凑胶囊"
         };
 
         private readonly Panel _nav = new BufferedPanel();
         // 每次发版改这里：用户在多台机器上排查时，先确认跑的是哪个包。
-        internal const string BuildTag = "LDD ui201";
+        internal const string BuildTag = "LDD ui221";
         private readonly Panel _host = new BufferedPanel();
         private readonly Label _title = new Label();
         private readonly Button _min = new Button();
@@ -853,6 +853,8 @@ namespace LDD
                     case 7: PagePower(); break;
                     case 8: PageNvidia(); break;
                     case 9: PageAdvanced(); break;
+                    case 10: PageAbout(); break;
+                    case 11: PageCompact(); break;
                     default: PageAbout(); break;
                 }
                 if (_page != null)
@@ -958,10 +960,10 @@ namespace LDD
                 _y += S(26);
             }
             Gap(2);
-            LabelRow("几何参数（位置锁定：屏幕顶边居中，不可拖动；刘海/常驻均解除偏移）");
+            LabelRow("几何参数（位置锁定：屏幕顶边居中，不可拖动；常驻最小 80×20）");
             bool notch = CFG.C.Mode == IslandMode.Notch;
-            RowGauge("常驻宽度", 160, 600, 2, " px", () => CFG.C.Width, v => CFG.C.Width = v, !notch, true);
-            RowGauge("常驻高度", 30, 160, 1, " px", () => CFG.C.Height, v => CFG.C.Height = v, !notch, true);
+            RowGauge("常驻宽度", Cfg.MinWidth, 600, 2, " px", () => CFG.C.Width, v => CFG.C.Width = v, !notch, true);
+            RowGauge("常驻高度", Cfg.MinHeight, 160, 1, " px", () => CFG.C.Height, v => CFG.C.Height = v, !notch, true);
             RowGauge("X 偏移（已锁定 0）", -960, 960, 1, " px", () => 0, v => { }, false, true);
             RowGauge("Y 偏移（已锁定 0）", -200, 400, 1, " px", () => 0, v => { }, false, true);
             RowGauge("刘海高度", 24, 140, 2, " px", () => CFG.C.NotchHeight, v => CFG.C.NotchHeight = v, notch, true);
@@ -970,7 +972,7 @@ namespace LDD
             LabelRow("行为");
             RowToggle("全局置顶", CFG.C.Topmost, v => { CFG.C.Topmost = v; if (App.Island != null) App.Island.TopMost = v; }, true, "150ms 节流改 Z 序");
             RowToggle("防录屏捕获", CFG.C.CaptureProtect, v => { CFG.C.CaptureProtect = v; App.Island?.ApplyCapture(); }, true, "WDA_EXCLUDEFROMCAPTURE");
-            RowToggle("开机自启", CFG.C.AutoStart, v => { CFG.C.AutoStart = v; App.AutoStartEnsure(); }, true, "HKCU 当前用户，无需管理员");
+            RowToggle("开机自启", CFG.C.AutoStart, v => { CFG.C.AutoStart = v; App.AutoStartEnsure(); }, true, "管理员运行时用计划任务（无 UAC，帧率可用）");
             if (!App.IsAdmin)
             {
                 var note = new Label { AutoSize = false,  Text = "当前为普通权限：电源计划、显卡驱动设置（NVAPI DRS）普通权限即可写入；仅『硬件加速 GPU 计划』等系统项需要管理员。", Left = S(8), Top = _y, Width = PageWidth(), Height = S(24), ForeColor = Color.FromArgb(230, 160, 120), Font = UIFont(11.3f), AutoEllipsis = true, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
@@ -999,7 +1001,7 @@ namespace LDD
         private void PageWidgets()
         {
             NewPage("小组件", "决定哪些系统事件会把灵动岛唤出。");
-            RowToggle("通知弹窗", CFG.C.NotifyOn, v => { CFG.C.NotifyOn = v; Mods.Set("notify", v ? MState.Ready : MState.Disabled, v ? "" : "已关闭"); }, true, "自绘窗口捕获 + 手机互联通知中心");
+            RowToggle("通知弹窗", CFG.C.NotifyOn, v => { CFG.C.NotifyOn = v; Mods.Set("notify", v ? MState.Ready : MState.Disabled, v ? "" : "已关闭"); }, true, "通知中心 Toast（微信 / QQ / 系统）+ 自绘弹窗 OCR + 手机互联；已过滤 Edge 恢复页面、主窗口与界面文字误报");
             RowToggle("音量条", CFG.C.VolumeWidget, v => CFG.C.VolumeWidget = v, true, "系统音量事件驱动");
             RowToggle("游戏帧率", CFG.C.GameWidget, v => CFG.C.GameWidget = v, true, "需已选游戏进程");
             RowToggle("性能面板", CFG.C.PerfWidget, v => CFG.C.PerfWidget = v, true, "双击灵动岛唤出");
@@ -1105,6 +1107,15 @@ namespace LDD
             }, true, "只在主题切到 XGF low 时原生接入 XG Flow 的 UI 共生引擎；其它主题只保留 effect.excluded=ldd 硬隔离，不混色、不叠材质");
             RowText("XG Flow 配置", XgFlowCompat.Status());
             RowText("运行联动", XgFlowCompat.DetailStatus());
+            Gap(2);
+            LabelRow("Xbox 模式（Windows 11 FSE）", "新版 Xbox 模式一次只合成一个应用窗口，第三方桌面悬浮层会被系统隐藏；LDD 自动停止无意义的置顶争抢，并把 Xbox 壳层排除出游戏误判。");
+            RowText("Xbox 状态", XboxMode.ActiveSummary());
+            RowButton("退出 Xbox 模式并显示 LDD（Win+F11）", () =>
+            {
+                string r = XboxMode.RequestExit();
+                Log.I("设置页：" + r);
+                RebuildPage();
+            }, 180);
             var xgLink = XgFlowCompat.Link;
             string materialText = xgLink.SkinMode > 0
                 ? "任务栏材质 " + (xgLink.SkinPreset.Length > 0 ? xgLink.SkinPreset : ("#" + xgLink.SkinMode)) +
@@ -1143,7 +1154,7 @@ namespace LDD
 
         private void PageGame()
         {
-            NewPage("游戏监控", "自动识别整屏游戏窗口；也可在下方额外勾选进程名（适合窗口化游戏）。前台或全屏运行都算游戏会话。");
+            NewPage("游戏监控", "自动识别带游戏平台/引擎特征的全屏游戏窗口；也可在下方额外勾选进程名（适合窗口化游戏或未被自动识别的游戏）。前台或全屏运行都算游戏会话。");
             RowButton("重新枚举窗口", () => { GameHub.Refresh(); RebuildPage(); }, 140);
             Gap(4);
 
@@ -1434,6 +1445,52 @@ namespace LDD
                     App.Restart();
                 }
             }, 180);
+        }
+
+        private void PageCompact()
+        {
+            try { DndWatch.Refresh(); } catch { }
+            NewPage("紧凑胶囊", "不展开消息/设备/音乐/AI/解压时，常驻胶囊只横向拉长、高度不变，两端展示运行中的任务图标或进度。点击对应图标可随时展开查看。");
+            LabelRow("总开关与免打扰");
+            RowToggle("仅胶囊显示（总开关）", CFG.C.CompactOnly, v =>
+            {
+                CFG.C.CompactOnly = v;
+                App.Island?.OnCompactEnvironmentChanged("设置：仅胶囊总开关");
+            }, true, "开：所有持续任务不自动展开，只留常驻胶囊两端图标");
+            RowToggle("跟随 Windows 专注 / 免打扰", CFG.C.CompactFollowDnd, v =>
+            {
+                CFG.C.CompactFollowDnd = v;
+                App.Island?.OnCompactEnvironmentChanged("设置：跟随免打扰");
+            }, true, "系统进入专注/免打扰时自动按“仅胶囊”处理");
+            RowText("当前 Windows 状态", DndWatch.IsActive ? ("免打扰生效中（" + DndWatch.Source + "）") : "未处于免打扰");
+            Gap();
+            LabelRow("分类自定义", "每项三档：跟随总开关 → 按上面的总开关/免打扰决定；始终仅胶囊 / 始终自动展开 为固定策略（“始终自动展开”会忽略总开关与免打扰）。");
+            string[] modes = { "跟随总开关", "始终仅胶囊", "始终自动展开" };
+            RowCombo("消息通知", modes, Math.Clamp(CFG.C.CompactNotifyMode, 0, 2),
+                v => { CFG.C.CompactNotifyMode = v; App.Island?.OnCompactEnvironmentChanged("设置：消息策略"); },
+                true, "仅胶囊时右上角铃铛+未读数，不展开通知正文");
+            RowCombo("AI 任务", modes, Math.Clamp(CFG.C.CompactAiMode, 0, 2),
+                v => { CFG.C.CompactAiMode = v; App.Island?.OnCompactEnvironmentChanged("设置：AI策略"); },
+                true, "仅胶囊时左端 AI 图标+进度%");
+            RowCombo("音乐播放", modes, Math.Clamp(CFG.C.CompactMediaMode, 0, 2),
+                v => { CFG.C.CompactMediaMode = v; App.Island?.OnCompactEnvironmentChanged("设置：音乐策略"); },
+                true, "仅胶囊时用均衡器/音符替代展开媒体卡");
+            RowCombo("设备连接（耳机等）", modes, Math.Clamp(CFG.C.CompactDeviceMode, 0, 2),
+                v => { CFG.C.CompactDeviceMode = v; App.Island?.OnCompactEnvironmentChanged("设置：设备策略"); },
+                true, "仅胶囊时显示已连接设备图标+电量");
+            RowCombo("解压进度", modes, Math.Clamp(CFG.C.CompactExtractMode, 0,2),
+                v => { CFG.C.CompactExtractMode = v; App.Island?.OnCompactEnvironmentChanged("设置：解压策略"); },
+                true, "默认“始终仅胶囊”，不抢屏；点压缩包图标看进度条卡");
+            Gap();
+            LabelRow("解压进度捕获", "自动识别常见解压软件的进行中窗口并读取进度百分比（优先真实进度条/UIA，读不到时显示滑动不确定进度，不伪造数字）。");
+            RowToggle("自动捕获应用解压进度", CFG.C.ExtractCaptureOn, v =>
+            {
+                CFG.C.ExtractCaptureOn = v;
+                App.Island?.OnCompactEnvironmentChanged("设置：解压捕获开关");
+            }, true, "支持 WinRAR / 7-Zip / Bandizip / 360压缩 / 资源管理器等");
+            RowText("捕获状态", ExtractHub.StatusText());
+            RowText("手动收回", "展开中的进行中任务（AI/音乐/设备/解压）点一下收回后，会记住“只留紧凑胶囊”，直到任务结束或再次点图标展开。");
+            RowText("生效方式", "本页开关立即生效并自动保存，无需重启。");
         }
 
         private void PageAbout()

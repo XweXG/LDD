@@ -17,14 +17,17 @@ namespace LDD
     {
         // ui199：位置锁定。灵动岛/常驻胶囊永远贴屏幕顶边居中，不再接受拖动，
         // 也清除 ui198 及以前拖动遗留的偏移（实测被拖成 OffsetX=291 导致整岛偏到右侧）。
-        public int Version { get; set; } = 5;
+        public int Version { get; set; } = 7;
         public IslandMode Mode { get; set; } = IslandMode.Floating;
         public IslandTheme Theme { get; set; } = IslandTheme.Gaussian;
 
-        // v3：常驻胶囊默认尺寸收敛。旧默认 360 宽、旧下限 240 都偏大，
-        // 新装用户和从旧配置迁移过来的用户都以 200×36 起步。
-        public int Width { get; set; } = 200;
-        public int Height { get; set; } = 36;
+        // ui204：常驻胶囊默认/下限再次收敛。150% 缩放下旧的 200×36 会变成
+        // 300×~46 物理像素，视觉上偏大；新装与旧默认迁移统一到 128×24
+        // （150% 下 192×36），滑杆最低可到 80×20（150% 下 120×30）。
+        public const int MinWidth = 80;
+        public const int MinHeight = 20;
+        public int Width { get; set; } = 128;
+        public int Height { get; set; } = 24;
         public int OffsetX { get; set; } = 0;
         public int OffsetY { get; set; } = 0;
         public int NotchHeight { get; set; } = 32;
@@ -47,6 +50,19 @@ namespace LDD
         public bool PerfWidget { get; set; } = true;
         public bool NotifyOn { get; set; } = true;
         public bool GameWidget { get; set; } = true;
+        // ui205：Apple 灵动岛式「紧凑胶囊」与“不自动展开”策略。
+        // CompactOnly：总开关，所有持续任务只在常驻胶囊左右两端展示图标，不自动展开。
+        // CompactFollowDnd：跟随 Windows 专注/勿扰，系统进入免打扰时自动按仅胶囊处理。
+        // CompactXxxMode（分类自定义）：0=跟随总开关；1=始终仅胶囊；2=始终自动展开（忽略总开关/免打扰）。
+        public bool CompactOnly { get; set; } = false;
+        public bool CompactFollowDnd { get; set; } = true;
+        public int CompactNotifyMode { get; set; } = 0;
+        public int CompactDeviceMode { get; set; } = 0;
+        public int CompactMediaMode { get; set; } = 0;
+        public int CompactAiMode { get; set; } = 0;
+        // 解压默认仅胶囊：后台解压不抢屏，点胶囊可看完整进度卡；可在设置里改为自动展开。
+        public int CompactExtractMode { get; set; } = 1;
+        public bool ExtractCaptureOn { get; set; } = true;
         // ui196：全设备连接中心。总开关与各设备类别默认全部开启（用户明确要求“通知是全部开起来的”）。
         public bool DeviceNotifyOn { get; set; } = true;
         public bool DeviceNotifyAudio { get; set; } = true;
@@ -128,11 +144,21 @@ namespace LDD
                 OffsetY = 0;
                 Version = 6;
             }
+            // v7（ui204）：常驻胶囊默认尺寸与下限下调。旧默认 200×36 在 150%
+            // 缩放下偏大，直接迁到新默认 128×24；旧下限 160×30 迁到 96×22，
+            // 其它用户自己调过的值不动（下方 Clamp 仍允许继续往下拖到 80×20）。
+            if (Version < 7)
+            {
+                if (Width == 200 && Height == 36) { Width = 128; Height = 24; }
+                else if (Width == 160 && Height == 30) { Width = 96; Height = 22; }
+                Version = 7;
+            }
             OffsetX = 0;
             OffsetY = 0;
             if (Version < 1) Version = 1;
             if (Version < 5) Version = 5;
             if (Version < 6) Version = 6;
+            if (Version < 7) Version = 7;
             if (!Enum.IsDefined(typeof(IslandMode), Mode)) Mode = IslandMode.Floating;
             if (!Enum.IsDefined(typeof(IslandTheme), Theme)) Theme = IslandTheme.Gaussian;
             // 主题 2 原为“液态玻璃”，枚举值保留给高斯模糊，老配置无需迁移。
@@ -141,8 +167,8 @@ namespace LDD
 
             // 边界必须和设置页滑杆的可调范围一致：滑杆能拖到的值，保存后
             // 再加载不能被悄悄夹回去，否则用户看到的就是“改了没生效”。
-            Width = Clamp(Width, 160, 600);
-            Height = Clamp(Height, 30, 220);
+            Width = Clamp(Width, MinWidth, 600);
+            Height = Clamp(Height, MinHeight, 220);
             NotchHeight = Clamp(NotchHeight, 24, 140);
             // 位置锁定（ui199/ui200）：OffsetX/OffsetY 不是可调项，始终顶边居中 0/0。
             OffsetX = 0;

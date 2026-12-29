@@ -57,6 +57,8 @@ namespace LDD
         public long PositionMs;
         public long DurationMs;
         public bool CanControl = true;
+        // ui213：播放器是否真的支持通过 SMTC 拖动进度（网易云音乐时间轴全 0，不支持）。
+        public bool CanSeek = true;
     }
 
     internal class PerfItem
@@ -79,6 +81,147 @@ namespace LDD
         public string Step = "";
         public int Progress = -1;
         public bool Done;
+    }
+
+    // ui205：解压进度捕获（Mods 事件 "extract"）。
+    internal class ExtractItem
+    {
+        public string Key = "";
+        public string App = "";
+        public string ExePath = "";
+        public int Pid;
+        public string Archive = "";
+        public string Detail = "";
+        // -1 = 暂时没读到百分比（窗口刚出现/自绘进度条），此时胶囊显示转圈、卡片显示流动进度条。
+        public int Percent = -1;
+        public bool Working = true;
+        public bool Done;
+        // 完成态的收尾说明：完成 / 已停止（窗口消失但没到 100% 时不冒充成功）。
+        public string EndNote = "";
+        public long BornMonoMs;
+    }
+
+    // ui215：Windows 自带「时钟」应用的闹钟 / 计时器镜像（数据来自 ms-alarmsService 后台桥）。
+    internal class ClockTimerItem
+    {
+        public string Id = "";
+        public string Name = "";
+        public long InitialMs;
+        public string CurrentStartTime = "0";
+        public double TimeRemainingAtLastPause;
+        public long StartFileTimeMs;
+
+        public bool IsRunning => CurrentStartTime != "0" && StartFileTimeMs > 0;
+        public long RemainingMs(long nowFileTimeMs)
+        {
+            if (IsRunning)
+            {
+                double v = TimeRemainingAtLastPause - (nowFileTimeMs - StartFileTimeMs);
+                return v <= 0 ? 0 : (long)Math.Round(v);
+            }
+            return TimeRemainingAtLastPause <= 0 ? 0 : (long)Math.Round(TimeRemainingAtLastPause);
+        }
+        public bool IsPaused => !IsRunning && TimeRemainingAtLastPause > 100 && TimeRemainingAtLastPause < InitialMs - 80;
+        public bool IsStopped => !IsRunning && !IsPaused;
+    }
+
+    internal class ClockAlarmItem
+    {
+        public string Id = "";
+        public string Name = "";
+        public int Hour;
+        public int Minute;
+        public bool IsEnabled;
+        public bool IsRecurring;
+        public int SnoozeInterval = 10;
+        public int DaySet = 127;
+    }
+
+    internal class ClockSnapshot
+    {
+        public List<ClockTimerItem> Timers = new List<ClockTimerItem>();
+        public List<ClockAlarmItem> Alarms = new List<ClockAlarmItem>();
+        public HashSet<string> RingingTimerIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> RingingAlarmIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public long AtMonoMs;
+        public string Label = "计时器";
+
+        public ClockTimerItem RingingTimer
+        {
+            get
+            {
+                if (Timers == null || RingingTimerIds == null || RingingTimerIds.Count == 0) return null;
+                for (int i = 0; i < Timers.Count; i++)
+                    if (RingingTimerIds.Contains(Timers[i].Id)) return Timers[i];
+                return null;
+            }
+        }
+
+        public ClockTimerItem PrimaryTimer(long nowFileTimeMs)
+        {
+            if (Timers == null) return null;
+            var ring = RingingTimer;
+            if (ring != null) return ring;
+            ClockTimerItem run = null, paused = null;
+            long best = long.MaxValue;
+            for (int i = 0; i < Timers.Count; i++)
+            {
+                var t = Timers[i];
+                if (t.IsRunning && t.RemainingMs(nowFileTimeMs) > 0)
+                {
+                    long rem = t.RemainingMs(nowFileTimeMs);
+                    if (rem < best) { best = rem; run = t; }
+                }
+                else if (t.IsPaused && paused == null) paused = t;
+            }
+            return run ?? paused;
+        }
+
+        public int ActiveTimerCount(long nowFileTimeMs)
+        {
+            if (Timers == null) return 0;
+            int n = 0;
+            for (int i = 0; i < Timers.Count; i++)
+                if ((Timers[i].IsRunning && Timers[i].RemainingMs(nowFileTimeMs) > 0) || Timers[i].IsPaused) n++;
+            return n;
+        }
+
+        public ClockAlarmItem RingingAlarm
+        {
+            get
+            {
+                if (Alarms == null) return null;
+                for (int i = 0; i < Alarms.Count; i++)
+                    if (RingingAlarmIds != null && RingingAlarmIds.Contains(Alarms[i].Id)) return Alarms[i];
+                return null;
+            }
+        }
+
+        public DateTime NextAlarmAt(DateTime now, out ClockAlarmItem item)
+        {
+            item = null;
+            if (Alarms == null) return DateTime.MaxValue;
+            DateTime best = DateTime.MaxValue;
+            for (int i = 0; i < Alarms.Count; i++)
+            {
+                var a = Alarms[i];
+                if (!a.IsEnabled) continue;
+                DateTime cand = now.Date.AddHours(a.Hour).AddMinutes(a.Minute);
+                if (cand <= now) cand = cand.AddDays(1);
+                if (a.IsRecurring && a.DaySet > 0 && a.DaySet < 127)
+                {
+                    // DaySet 位序按系统（Sunday=bit0）；仅在候选不满足时顺延最多 7 天。
+                    for (int k = 0; k < 7; k++)
+                    {
+                        int dow = (int)cand.DayOfWeek;
+                        if ((a.DaySet & (1 << dow)) != 0) break;
+                        cand = cand.AddDays(1);
+                    }
+                }
+                if (cand < best) { best = cand; item = a; }
+            }
+            return best;
+        }
     }
 
     internal class AiItem

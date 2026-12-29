@@ -17,27 +17,21 @@ namespace LDD
         private static IntPtr _hook;
         private static Nat.WinEventDelegate _proc;
         private static System.Threading.Timer _sweep;
+        // 窗口 OCR 只负责“自绘消息弹窗”的即时通讯/互联软件。
+        // 浏览器、系统壳、AI 桌面端统一走 Windows 通知中心（标准 Toast），
+        // 不再用 OCR 扫它们的主窗口——旧日志里 DeepSeek/豆包/Chrome/Edge 的
+        // 几百条误报全部来自这里。
         private static readonly HashSet<string> _apps = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "WeChat", "Weixin", "WeChatAppEx", "WeChatApp", "WXWork", "WeCom",
             "QQ", "QQNT", "TIM", "DingTalk", "Feishu", "Lark",
-            "Xiaohongshu", "BaiduNetdisk", "chrome", "msedge", "firefox",
-            "Telegram", "Discord", "explorer", "ShellExperienceHost", "ApplicationFrameHost",
-            // 手机厂商互联 / Windows 手机连接：通知可能是自家小窗，也可能走系统 Toast
-            "PhoneExperienceHost", "YourPhone", "PhoneLink", "PCConnect", "OplusPCConnect",
-            "OppoPCConnect", "OppoConnect", "ColorOSConnect", "MiSmartShare", "XiaomiPCManager",
-            "MiConnect", "MIUI+", "PCManager", "HuaweiPCManager", "MultiScreenCollaboration",
+            "Xiaohongshu", "BaiduNetdisk", "Telegram", "Discord",
+            // 手机厂商互联：通知可能是自家绘制小窗；若通知中心监听在线，会优先走结构化 Toast。
+            "PCConnect", "OplusPCConnect", "OppoPCConnect", "OppoConnect",
+            "ColorOSConnect", "MiSmartShare", "XiaomiPCManager", "MiConnect", "MIUI+",
+            "PCManager", "HuaweiPCManager", "MultiScreenCollaboration",
             "vivoPCManager", "vivoEasyShare", "EasyShare", "vivoConnect", "SamsungFlow",
-            "SamsungFlowService", "HonorShare", "HonorPCManager",
-            // 主流 AI 桌面端：只在出现 toast/悬浮气泡时收，不把主聊天窗口当通知
-            "DeepSeek", "DeepSeek Desktop", "deepseek-desktop", "deepseek-harness",
-            "DeepSeek 启境版", "DeepSeek启境版",
-            "ChatGPT", "OpenAI", "Doubao", "Doubao Desktop", "Kimi", "Moonshot",
-            "Claude", "Anthropic", "Gemini", "Google AI Studio", "Copilot",
-            "Perplexity", "Poe", "Qwen", "Tongyi", "Yuanbao", "Hunyuan", "Wenxin",
-            "Ernie", "Coze", "Cursor", "Windsurf", "CherryStudio", "Chatbox",
-            "LM Studio", "Ollama", "Jan", "Msty", "Zhipu", "ChatGLM", "SparkDesk",
-            "Xinghuo", "Sider", "Monica"
+            "SamsungFlowService", "HonorShare", "HonorPCManager"
         };
         // 这些是大型编辑/工作台主窗口，不可能是系统 toast；曾把 CapCut 的整个
         // 时间线 UI 当通知刷到岛上，必须直接拒绝。
@@ -47,27 +41,27 @@ namespace LDD
             "Premiere", "Adobe Premiere Pro", "AfterFX", "Photoshop", "Illustrator",
             "Resolve", "DaVinci Resolve", "Code", "devenv", "Figma",
             // 资源管理器/系统壳的导航窗格、详细信息窗格会被 OCR 成“系统通知”，
-            // 用户看到的就是连续不断的假消息；文件类系统提示不再进岛。
-            "explorer"
-        };
-
-        private static readonly HashSet<string> _aiApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            "DeepSeek", "DeepSeek Desktop", "deepseek-desktop", "deepseek-harness",
-            "DeepSeek 启境版", "DeepSeek启境版",
-            "ChatGPT", "OpenAI", "Doubao", "Doubao Desktop", "Kimi", "Moonshot",
-            "Claude", "Anthropic", "Gemini", "Google AI Studio", "Copilot",
-            "Perplexity", "Poe", "Qwen", "Tongyi", "Yuanbao", "Hunyuan", "Wenxin",
-            "Ernie", "Coze", "Cursor", "Windsurf", "CherryStudio", "Chatbox",
-            "LM Studio", "Ollama", "Jan", "Msty", "Zhipu", "ChatGLM", "SparkDesk",
-            "Xinghuo", "Sider", "Monica"
+            // 用户看到的就是连续不断的假消息；文件类系统提示不再走窗口 OCR。
+            "explorer", "ShellExperienceHost", "ApplicationFrameHost",
+            // Xbox FSE 壳层与 Game Bar 不是消息来源，也不是游戏。
+            "XboxPcAppCE", "XboxPcAppFT", "XboxGameBarWidgets", "GameBar", "GameBarFTServer"
         };
 
         private static readonly List<NotifyItem> _history = new List<NotifyItem>();
         private static readonly Dictionary<long, string> _recentNorm = new Dictionary<long, string>();
         private static readonly Dictionary<long, long> _recentTick = new Dictionary<long, long>();
         private static readonly Dictionary<string, long> _recentAll = new Dictionary<string, long>();
+        // 跨来源突发去重：同一条消息同时被窗口 OCR 和通知中心 Toast 抓到，3 秒内只放行一次。
+        private static readonly Dictionary<string, long> _recentBurst = new Dictionary<string, long>();
+        private static readonly Dictionary<string, string> _recentBurstSrc = new Dictionary<string, string>();
+        private static readonly HashSet<long> _inflight = new HashSet<long>();
+        private static readonly Dictionary<long, long> _lastHandled = new Dictionary<long, long>();
+        // 每个窗口最近一次被检查的时间：用来区分“同一弹窗一直挂在屏幕上”与“弹窗消失后又有同文新消息”。
+        private static readonly Dictionary<long, long> _lastSeen = new Dictionary<long, long>();
         private static readonly object _gate = new object();
+        private static readonly object _statGate = new object();
+        private static readonly Dictionary<string, int> _rejectReasons = new Dictionary<string, int>();
+        private static int _statSweep, _statLooked, _statCaptured, _statFiltered;
 
         public static IReadOnlyList<NotifyItem> History => _history;
 
@@ -90,9 +84,10 @@ namespace LDD
                     return;
                 }
                 Mods.Set("notify", MState.Ready);
-                // 兜底轮询：部分自绘弹窗不发 SHOW 事件，或在我们启动前已出现
-                _sweep = new System.Threading.Timer(_ => Sweep(), null, 700, 900);
-                Log.I("通知监听已启动（事件钩子 + 轮询兜底 + OCR）");
+                // 兜底轮询：部分自绘弹窗不发 SHOW 事件，或在我们启动前已出现。
+                // ui203：轮询从 900ms 收紧到 350ms，短命弹窗/自绘 Toast 的漏抓率显著下降。
+                _sweep = new System.Threading.Timer(_ => Sweep(), null, 300, 350);
+                Log.I("通知监听已启动（窗口事件钩子 + 轮询兜底 + OCR；浏览器/系统/AI 桌面端走通知中心 Toast）");
             }
             catch (Exception ex)
             {
@@ -114,12 +109,14 @@ namespace LDD
         {
             try
             {
+                Interlocked.Increment(ref _statSweep);
                 uint self = (uint)Process.GetCurrentProcess().Id;
                 Nat.EnumWindows((h, l) =>
                 {
                     try
                     {
                         if (!LooksLikeToast(h)) return true;
+                        Interlocked.Increment(ref _statLooked);
                         Nat.GetWindowThreadProcessId(h, out uint pid);
                         if (pid == 0 || pid == self) return true;
                         ThreadPool.QueueUserWorkItem(_ =>
@@ -137,25 +134,38 @@ namespace LDD
         private static bool LooksLikeToast(IntPtr hwnd)
         {
             if (!Nat.IsWindowVisible(hwnd)) return false;
+            if (Nat.IsIconic(hwnd)) return false;
             Nat.GetWindowRect(hwnd, out var rc);
             int w = rc.Width, h = rc.Height;
-            if (w < 200 || w > 760 || h < 44 || h > 400) return false;
+            // 高 DPI 下自绘 Toast 会被系统放大到 600–900px 宽，旧上限 640 会直接漏掉。
+            if (w < 180 || w > 900 || h < 40 || h > 480) return false;
             string cls = GetClass(hwnd).ToLowerInvariant();
             if (cls.Contains("tooltip") || cls.Contains("menu") || cls.Contains("ldd")) return false;
-            bool shape = (w >= 240 && w <= 700 && h >= 56 && h <= 340);
-            if (!shape && !(cls.Contains("toast") || cls.Contains("popup") || cls.Contains("notify") || cls.Contains("float"))) return false;
-            var wa = Screen.PrimaryScreen.WorkingArea;
-            bool bottomRight = rc.Bottom > wa.Bottom - 300 && rc.Right > wa.Right - 600;
+            bool explicitToast = cls.Contains("toast") || cls.Contains("notify") || cls.Contains("balloon");
+            bool shape = w >= 200 && w <= 860 && h >= 44 && h <= 440 && w >= h * 1.05;
+            if (!shape && !explicitToast) return false;
+            return IsToastPosition(hwnd, rc);
+        }
+
+        private static bool IsToastPosition(IntPtr hwnd, Nat.RECT rc)
+        {
+            var wa = Screen.FromHandle(hwnd).WorkingArea;
+            // 阈值按工作区尺寸自适应，避免 4K/150%–200% 缩放下右上角 Toast 落在判定线外。
+            int edgeX = Math.Max(80, wa.Width / 12);
+            int zoneX = Math.Max(640, wa.Width / 4);
+            int zoneY = Math.Max(200, wa.Height / 4);
+            bool bottomRight = rc.Bottom > wa.Bottom - Math.Max(360, zoneY) && rc.Right > wa.Right - zoneX;
             int cx = (rc.Left + rc.Right) / 2;
-            bool topCenter = rc.Top < 140 && Math.Abs(cx - (wa.Left + wa.Width / 2)) < 480;
-            // Win11 的系统通知默认在右上角，不能再只认“顶部居中”。
-            bool topRight = rc.Top < 160 && rc.Right > wa.Right - 40;
+            bool topCenter = rc.Top < wa.Top + Math.Max(170, wa.Height / 6)
+                && Math.Abs(cx - (wa.Left + wa.Width / 2)) < Math.Max(520, wa.Width / 4);
+            // Win11 原生通知默认在右上角，自绘弹窗也常停在这里。
+            bool topRight = rc.Top < wa.Top + Math.Max(200, wa.Height / 5) && rc.Right > wa.Right - edgeX;
             return bottomRight || topCenter || topRight;
         }
 
         private static void HandleWindow(IntPtr hwnd)
         {
-            if (!Nat.IsWindowVisible(hwnd)) return;
+            if (!Nat.IsWindowVisible(hwnd) || Nat.IsIconic(hwnd)) return;
             Nat.GetWindowThreadProcessId(hwnd, out uint pid);
             if (pid == 0) return;
             string proc;
@@ -163,132 +173,235 @@ namespace LDD
             // XG Work 自己的壳层/性能浮层不是系统通知，否则会不断盖掉岛上正在播的动画。
             string pl = proc.ToLowerInvariant();
             if (pl.Contains("xgwork") || pl.Contains("xgflow") || pl == "xg flow") return;
-            // Windows 手机连接统一走通知中心监听，避免同一条手机消息既被 Toast OCR
+            // Windows 手机连接/系统壳统一走通知中心监听，避免同一条消息既被 Toast OCR
             // 抓一次、又被 UserNotificationListener 抓一次。
             if (PhoneNotifyHub.IsReady &&
                 (pl.Contains("phoneexperiencehost") || pl.Contains("yourphone") || pl.Contains("phonelink")))
                 return;
             if (_denyApps.Contains(proc)) return;
             bool known = _apps.Contains(proc);
-            bool ai = _aiApps.Contains(proc);
-            if (!known && !IsCornerPopup(hwnd)) return;
-
-            string cls = GetClass(hwnd);
-            string title = GetTitle(hwnd);
-            if (IsShellNoise(cls, title)) return;
             if (!known)
             {
-                // 未在白名单里的进程，只接受类名明确是 toast/popup/notify 的窗口；
-                // 不能再把任意“屏幕顶部居中的小窗口”当通知，CapCut 这类编辑器
-                // 的浮动面板就是这样被误收进来的。
-                string cl = cls.ToLowerInvariant();
-                bool explicitToast = cl.Contains("toast") || cl.Contains("notify") || cl.Contains("balloon");
-                if (!explicitToast) return;
+                // 未在白名单里的进程，只接受类名明确是 toast/notify/balloon 的小窗。
+                string cl0 = GetClass(hwnd).ToLowerInvariant();
+                bool explicit0 = cl0.Contains("toast") || cl0.Contains("notify") || cl0.Contains("balloon");
+                if (!explicit0) return;
             }
+
+            string cls = GetClass(hwnd);
+            string title0 = GetTitle(hwnd);
+            if (IsShellNoise(cls, title0)) return;
+
+            // 主窗口永远不是通知。旧版只看尺寸/角落：把缩到角落的微信、豆包、DeepSeek、
+            // Chrome 主窗口整页 OCR 成“通知”，是 12 月日志里最大的误报来源。
+            if (IsProcessMainWindow(hwnd, pid)) { RecordReject("主窗口"); return; }
+
             Nat.GetWindowRect(hwnd, out var rc);
             int w = rc.Width, h = rc.Height;
-            if (w < 160 || w > 1000 || h < 40 || h > 620) return;
-            if (rc.Bottom > Screen.PrimaryScreen.Bounds.Bottom + 40) return;
+            if (w < 180 || w > 900 || h < 40 || h > 480) return;
+            var screen = Screen.FromHandle(hwnd);
+            if (rc.Bottom > screen.Bounds.Bottom + 40 || rc.Top < screen.Bounds.Top - 40) return;
 
-            // 只接受疑似弹窗：标题/类名带提示，或尺寸符合 toast 比例
-            bool toastLike = cls.ToLowerInvariant().Contains("toast") || cls.ToLowerInvariant().Contains("popup")
-                || cls.ToLowerInvariant().Contains("notify") || cls.ToLowerInvariant().Contains("float")
-                || (w >= 240 && w <= 640 && h >= 60 && h <= 260);
-            // 普通应用的主窗口不是通知：只有 class/尺寸像 toast，或停在屏幕角落的小气泡才收。
-            // 系统通知宿主本身例外，否则 Windows 原生通知会被一起挡掉。
-            if (!toastLike && !IsCornerPopup(hwnd))
-            {
-                string pp = (proc ?? "").ToLowerInvariant();
-                bool host = pp.Contains("shellexperiencehost") || pp.Contains("applicationframehost")
-                    || pp.Contains("systemsettings") || pp == "explorer";
-                // 资源管理器主窗口、系统设置主窗口仍然不是通知；只有真正的 toast 才放行。
-                if (!host || !toastLike) return;
-            }
+            string cl = cls.ToLowerInvariant();
+            bool explicitToast = cl.Contains("toast") || cl.Contains("popup") || cl.Contains("notify")
+                || cl.Contains("balloon") || cl.Contains("float");
+            bool shape = w >= 200 && w <= 860 && h >= 44 && h <= 440 && w >= h * 1.05;
+            if (!shape && !explicitToast) return;
+            if (!IsToastPosition(hwnd, rc)) return;
 
-            string body = ExtractText(hwnd, rc, toastLike);
-            if (string.IsNullOrWhiteSpace(body) && string.IsNullOrWhiteSpace(title)) return;
-            if (body.Length < 2 && title.Length < 2) return;
-            string bx = body.Trim();
-            if (bx == "运行中的应用程序" || bx == "任务视图" || bx == "系统") return;
-
-            string key = hwnd.ToInt64() + "|" + (title + body).GetHashCode();
-            long now = Environment.TickCount64;
-
-            string appName = FriendlyName(proc);
-            // 系统通知宿主本身不知道来源；浏览器/桌面端的 AI 通知则尽量从标题正文还原，
-            // 这样 DeepSeek、ChatGPT、豆包、Kimi 等会显示成对应 AI，而不是统称 Chrome。
-            // 只有系统通知宿主和浏览器不知道来源，才从标题/正文猜 AI。
-            // 普通桌面程序（例如 XG Work 的 AI 配置页）即使正文出现 OpenAI/ChatGPT
-            // 也不能被误判成 AI 通知，否则会把主窗口内容整段弹到岛上。
-            if (appName == "系统" || appName == "Chrome" || appName == "Edge")
-                appName = InferApp(title + " " + body) ?? appName;
-            string head = string.IsNullOrWhiteSpace(title) ? appName : title.Trim();
-            string text = CleanBody(body, head, appName);
-            if (string.IsNullOrWhiteSpace(text) && appName != "系统") text = head;
-            if (string.IsNullOrWhiteSpace(text) && string.IsNullOrWhiteSpace(title)) return;
-            // 拖拽预览、托盘溢出窗口、XAML 嗅探器不是通知，别让它们反复弹岛。
-            string raw = title + "|" + body;
-            if (raw.Contains("系统托盘溢出窗口") || raw.Contains("DesktopWindowXamlSource")) return;
-            // 资源管理器/系统壳的控件名、文件操作菜单、剪辑器时间线文字被 OCR 后
-            // 很像“消息”，但都是纯 UI 噪声，直接丢弃。
-            string[] junk = { "ShellView", "Non Client Input Sink", "命名空间树状", "详细信息窗格",
-                              "导航窗格", "参与创作的艺术家", "重命名共享删除", "复制我的手机",
-                              "Microsoft Clipchamp", "Input Capture Window", "Output Painter",
-                              "DX Child Window" };
-            foreach (var j in junk) if (raw.Contains(j)) return;
-            if (head == "Drag" || text == "Drag" || text == "+ 复制" || text == "复制") return;
-
-            var item = new NotifyItem
-            {
-                App = appName,
-                Title = head.Length > 40 ? head.Substring(0, 40) : head,
-                Body = text.Length > 220 ? text.Substring(0, 220) : text,
-                Hwnd = hwnd,
-                Time = DateTime.Now,
-                Key = key
-            };
-            string norm = Norm(title + "|" + body);
+            long hk = hwnd.ToInt64();
+            long now0 = Environment.TickCount64;
+            long prevSeenAt = 0;
             lock (_gate)
             {
-                // 静默期内连 OCR/Toast 捕获也一并挡掉：暴力模式开场卡那两秒
-                // 只允许它自己占着岛，任何插队都会让开场卡变成“系统通知”。
-                if (Environment.TickCount64 < _muteUntil) return;
-                long k = hwnd.ToInt64();
-                long last = 0;
-                if (_recentTick.TryGetValue(k, out last))
-                {
-                    string prev = _recentNorm[k] ?? "";
-                    // 同一句柄：内容几乎一样（OCR 抖动/轮询重复）就忽略；内容明显不同视为新消息放行
-                    if (now - last < 10000 && Sim(prev, norm) > 0.82) return;
-                    if (now - last < 60000 && prev == norm) return;
-                }
-                _recentTick[k] = now;
-                _recentNorm[k] = norm;
-                // 跨句柄去重：UU 远程等每分钟新建一个相同 toast 窗口，按内容拦掉。
-                if (norm.Length >= 4)
-                {
-                    long allLast;
-                    // 同一 App 的同一句内容 30 秒内只放行一次，不再用 5 分钟全局拦截：
-                    // 之前“新消息/查看”这类短句会被误判成旧提示，用户连收几条都看不到。
-                    string allKey = appName + "|" + norm;
-                    if (_recentAll.TryGetValue(allKey, out allLast) && now - allLast < 30000) return;
-                    _recentAll[allKey] = now;
-                    if (_recentAll.Count > 96)
-                    {
-                        foreach (var key3 in new List<string>(_recentAll.Keys))
-                            if (now - _recentAll[key3] > 120000) _recentAll.Remove(key3);
-                    }
-                }
-                if (_recentTick.Count > 64)
-                {
-                    foreach (var key2 in new List<long>(_recentTick.Keys))
-                        if (now - _recentTick[key2] > 120000) { _recentTick.Remove(key2); _recentNorm.Remove(key2); }
-                }
-                _history.Insert(0, item);
-                while (_history.Count > 30) _history.RemoveAt(_history.Count - 1);
+                // 同一窗口 450ms 内只处理一次：挡住 SHOW 事件与 350ms 轮询的并发重入，
+                // 同时避免旧版 1.2s 重入窗口把快速更新/短命弹窗直接吞掉。
+                if (_lastHandled.TryGetValue(hk, out long lastAt) && now0 - lastAt < 450) return;
+                if (!_inflight.Add(hk)) return;
+                _lastHandled[hk] = now0;
+                _lastSeen.TryGetValue(hk, out prevSeenAt);
+                _lastSeen[hk] = now0;
             }
-            Log.I("捕获通知：" + appName + " / " + item.Title + " / " + item.Body);
-            Mods.Raise("notify", item);
+            try
+            {
+                string body = ExtractText(hwnd, rc, shape);
+                if (string.IsNullOrWhiteSpace(body) && string.IsNullOrWhiteSpace(title0)) return;
+
+                string appName = FriendlyName(proc);
+                NotifyFilter.SplitMessage(appName, title0, body, out string head, out string text);
+                if (string.IsNullOrWhiteSpace(head))
+                {
+                    RecordReject("无有效标题");
+                    return;
+                }
+                string reason = NotifyFilter.NoiseReason(appName, head, text);
+                if (reason != null)
+                {
+                    RecordReject(reason);
+                    return;
+                }
+
+                string full = (head + "|" + text).Trim();
+                string key = hk + "|" + full.GetHashCode();
+                long now = Environment.TickCount64;
+                string norm = NotifyFilter.NormKey(full);
+                var item = new NotifyItem
+                {
+                    App = appName,
+                    Title = head.Length > 40 ? head.Substring(0, 40) : head,
+                    Body = text.Length > 220 ? text.Substring(0, 220) : text,
+                    Hwnd = hwnd,
+                    Time = DateTime.Now,
+                    Key = key
+                };
+                lock (_gate)
+                {
+                    // 静默期内连 OCR/Toast 捕获也一并挡掉。
+                    if (Environment.TickCount64 < _muteUntil) return;
+                    long last = 0;
+                    if (_recentTick.TryGetValue(hk, out last))
+                    {
+                        string prev = _recentNorm[hk] ?? "";
+                        // 连续可见（2 秒内一直有检查到）且内容没变：说明是同一个弹窗还挂在屏幕上，无论多久都不重复进岛。
+                        bool continuous = prevSeenAt > 0 && now0 - prevSeenAt < 2000;
+                        if (continuous && prev == norm) return;
+                        // 同一句柄：3 秒内高度相似才视为 OCR 抖动（弹窗消失后同文重弹可正常捕获）。
+                        if (now - last < 3000 && Sim(prev, norm) > 0.86) return;
+                    }
+                    if (norm.Length >= 3 && !PassBurstLocked(appName, norm, now, "ocr")) return;
+                    if (norm.Length >= 4)
+                    {
+                        long allLast;
+                        string allKey = appName + "|" + norm;
+                        if (_recentAll.TryGetValue(allKey, out allLast) && now - allLast < 6000) return;
+                        _recentAll[allKey] = now;
+                        if (_recentAll.Count > 96)
+                        {
+                            foreach (string k3 in new List<string>(_recentAll.Keys))
+                                if (now - _recentAll[k3] > 120000) _recentAll.Remove(k3);
+                        }
+                    }
+                    _recentTick[hk] = now;
+                    _recentNorm[hk] = norm;
+                    if (_recentTick.Count > 64)
+                    {
+                        foreach (long k2 in new List<long>(_recentTick.Keys))
+                            if (now - _recentTick[k2] > 120000) { _recentTick.Remove(k2); _recentNorm.Remove(k2); }
+                    }
+                    if (_lastHandled.Count > 128)
+                    {
+                        foreach (long k4 in new List<long>(_lastHandled.Keys))
+                            if (now - _lastHandled[k4] > 120000) { _lastHandled.Remove(k4); _lastSeen.Remove(k4); }
+                    }
+                    _history.Insert(0, item);
+                    while (_history.Count > 30) _history.RemoveAt(_history.Count - 1);
+                }
+                Interlocked.Increment(ref _statCaptured);
+                Log.I("捕获通知：" + appName + " / " + item.Title + " / " + item.Body);
+                Mods.Raise("notify", item);
+            }
+            catch (Exception ex) { Log.W("通知处理异常：" + ex.Message); }
+            finally { lock (_gate) _inflight.Remove(hk); }
+        }
+
+        // 跨来源去重：同一句柄/同一条 Toast 的重复由签名与窗口去重负责；
+        // 只有“来源不同但文本相同”的短窗口重叠（OCR 与 Toast 同时抓到同一条）才拦。
+        // 旧版不分来源统一 3 秒拦截，会把同一联系人 3 秒内连发的两条相同消息吞掉。
+        private static bool PassBurstLocked(string app, string norm, long now, string source)
+        {
+            if (string.IsNullOrEmpty(norm)) return true;
+            string k = (app ?? "") + "|" + norm;
+            if (_recentBurst.TryGetValue(k, out long last) && now - last < 1800
+                && _recentBurstSrc.TryGetValue(k, out string prevSrc)
+                && !string.Equals(prevSrc, source, StringComparison.Ordinal))
+            {
+                _recentBurst[k] = now;
+                _recentBurstSrc[k] = source;
+                return false;
+            }
+            _recentBurst[k] = now;
+            _recentBurstSrc[k] = source;
+            if (_recentBurst.Count > 160)
+            {
+                foreach (string x in new List<string>(_recentBurst.Keys))
+                    if (now - _recentBurst[x] > 15000) { _recentBurst.Remove(x); _recentBurstSrc.Remove(x); }
+            }
+            return true;
+        }
+
+        /// <summary>判断窗口是否是该进程的主窗口/普通应用窗口，而不是独立 Toast。</summary>
+        private static bool IsProcessMainWindow(IntPtr hwnd, uint pid)
+        {
+            try
+            {
+                using (var p = Process.GetProcessById((int)pid))
+                    if (p.MainWindowHandle == hwnd) return true;
+            }
+            catch { }
+            try
+            {
+                int st = Nat.GetWindowLong(hwnd, -16);
+                bool thick = (st & 0x00040000) != 0; // WS_THICKFRAME
+                bool minmax = (st & 0x00030000) == 0x00030000; // 最小化 + 最大化按钮
+                if (thick && minmax) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        private static void RecordReject(string reason)
+        {
+            Interlocked.Increment(ref _statFiltered);
+            lock (_statGate)
+            {
+                _rejectReasons.TryGetValue(reason, out int n);
+                _rejectReasons[reason] = n + 1;
+            }
+        }
+
+        public static string CaptureStateText()
+        {
+            int sweep = Volatile.Read(ref _statSweep);
+            int looked = Volatile.Read(ref _statLooked);
+            int captured = Volatile.Read(ref _statCaptured);
+            int filtered = Volatile.Read(ref _statFiltered);
+            string rejects = "-";
+            lock (_statGate)
+            {
+                if (_rejectReasons.Count > 0)
+                {
+                    var list = new List<KeyValuePair<string, int>>(_rejectReasons);
+                    list.Sort((a, b) => b.Value.CompareTo(a.Value));
+                    var sb = new StringBuilder();
+                    for (int i = 0; i < list.Count && i < 6; i++)
+                    {
+                        if (i > 0) sb.Append(",");
+                        sb.Append(list[i].Key).Append("=").Append(list[i].Value);
+                    }
+                    rejects = sb.ToString();
+                }
+            }
+            int hist;
+            lock (_gate) hist = _history.Count;
+            return "notify-capture: sweep=" + sweep + " looked=" + looked + " captured=" + captured
+                + " filtered=" + filtered + " | rejects=" + rejects + " | history=" + hist;
+        }
+
+        /// <summary>IPC 过滤规则自测：输入 app/aumid/title/body，返回会进岛的规范化结果或拒绝原因。</summary>
+        public static string EvaluateFilter(string raw)
+        {
+            string[] p = (raw ?? "").Split('|');
+            string display = p.Length > 0 ? p[0] : "";
+            string aumid = p.Length > 1 ? p[1] : "";
+            string title0 = p.Length > 2 ? p[2] : "";
+            string body0 = p.Length > 3 ? p[3] : "";
+            bool bridge = PhoneNotifyHub.IsBridgeName(display, aumid);
+            string app = bridge ? PhoneNotifyHub.FriendlyBridge(display, aumid) : NotifyFilter.DesktopAppName(display, aumid);
+            if (app == null) return "REJECT|未知或未支持的来源";
+            NotifyFilter.SplitMessage(app, title0, body0, out string title, out string body);
+            string reason = NotifyFilter.NoiseReason(app, title, body);
+            if (reason != null) return "REJECT|" + reason;
+            return "OK|app=" + app + "|title=" + title + "|body=" + body;
         }
 
         private static string Norm(string s)
@@ -312,23 +425,25 @@ namespace LDD
             lock (_gate) _muteUntil = until;
         }
 
-        // 外部通知源（手机互联 / 通知中心）统一从这里进岛：
-        // 走与窗口 OCR 相同的历史与去重，避免同一条手机消息被 Toast 窗口再弹一次。
-        internal static bool PublishExternal(NotifyItem item, bool dedupe)
+        // 外部通知源（手机互联 / 通知中心 Toast / 本机提示）统一从这里进岛：
+        // 走与窗口 OCR 相同的历史与去重，避免同一条消息被两条通道各弹一次。
+        internal static bool PublishExternal(NotifyItem item, bool dedupe, string source = "phone")
         {
             if (item == null) return false;
+            string norm = NotifyFilter.NormKey((item.Title ?? "") + "|" + (item.Body ?? ""));
+            long now = Environment.TickCount64;
             lock (_gate)
             {
-                if (Environment.TickCount64 < _muteUntil)
+                if (now < _muteUntil)
                 {
                     Log.I("通知静默期，暂不展示：" + item.Title);
                     return false;
                 }
-            }
-            string norm = Norm((item.Title ?? "") + "|" + (item.Body ?? ""));
-            long now = Environment.TickCount64;
-            lock (_gate)
-            {
+                if (norm.Length >= 3 && !PassBurstLocked(item.App ?? "", norm, now, source))
+                {
+                    Log.I("跨来源重复通知已拦截：" + item.App + " / " + item.Title);
+                    return false;
+                }
                 if (dedupe && norm.Length >= 4)
                 {
                     string allKey = (item.App ?? "") + "|" + norm;
@@ -343,7 +458,9 @@ namespace LDD
                 _history.Insert(0, item);
                 while (_history.Count > 30) _history.RemoveAt(_history.Count - 1);
             }
-            Log.I("接收手机互联通知：" + item.App + " / " + item.Title + " / " + item.Body);
+            string label = source == "toast" ? "接收通知中心 Toast："
+                : source == "self" ? "本机提示：" : "接收手机互联通知：";
+            Log.I(label + item.App + " / " + item.Title + " / " + item.Body);
             Mods.Raise("notify", item);
             return true;
         }
@@ -469,6 +586,7 @@ namespace LDD
             switch (proc.ToLowerInvariant())
             {
                 case "wechat": case "weixin": return "微信";
+                case "wxwork": case "wecom": return "企业微信";
                 case "qq": case "qqnt": return "QQ";
                 case "xiaohongshu": return "小红书";
                 case "baidunetdisk": return "百度网盘";
@@ -535,20 +653,20 @@ namespace LDD
         {
             var parts = new List<string>();
             string t = GetTitle(hwnd);
-            if (!string.IsNullOrWhiteSpace(t)) parts.Add(t);
+            if (!string.IsNullOrWhiteSpace(t)) parts.Add(t.Trim());
 
             EnumChildText(hwnd, parts, 0);
-            string joined = string.Join(" ", parts).Trim();
+            string joined = string.Join("\n", parts).Trim();
             // 子窗口/标题已给出可读文本就优先使用，OCR 仅在文本过少时兜底（避免 OCR 抖动产生重复）
             if (joined.Length >= 8) return joined;
             string ocr = OcrWindow(hwnd, rc);
             if (!string.IsNullOrWhiteSpace(ocr))
             {
                 if (string.IsNullOrEmpty(joined)) return ocr;
-                string a = ocr.Replace(" ", "");
-                string b = joined.Replace(" ", "");
+                string a = ocr.Replace(" ", "").Replace("\n", "");
+                string b = joined.Replace(" ", "").Replace("\n", "");
                 if (a.Contains(b)) return ocr;
-                return (joined + " " + ocr).Trim();
+                return (joined + "\n" + ocr).Trim();
             }
             return joined;
         }
@@ -616,19 +734,22 @@ namespace LDD
                             g.CopyFromScreen(rc.Left, rc.Top, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
                     }
 
-                    byte[] png;
+                    byte[] png, pngInv = null;
                     Bitmap big = null;
                     try
                     {
                         Bitmap src = bmp;
-                        if (w < 720 && h * 2 <= (int)Windows.Media.Ocr.OcrEngine.MaxImageDimension)
+                        // 小窗（微信/QQ 自绘弹窗）按 3 倍放大，其余按 2 倍，提升首行加粗发送者的 OCR 命中率。
+                        int scale = w < 400 ? 3 : (w < 720 ? 2 : 1);
+                        if (scale > 1 && h * scale <= (int)Windows.Media.Ocr.OcrEngine.MaxImageDimension
+                            && w * scale <= (int)Windows.Media.Ocr.OcrEngine.MaxImageDimension)
                         {
-                            big = new Bitmap(w * 2, h * 2, PixelFormat.Format32bppArgb);
+                            big = new Bitmap(w * scale, h * scale, PixelFormat.Format32bppArgb);
                             using (var bg = Graphics.FromImage(big))
                             {
                                 bg.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
                                 bg.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
-                                bg.DrawImage(bmp, 0, 0, w * 2, h * 2);
+                                bg.DrawImage(bmp, 0, 0, w * scale, h * scale);
                             }
                             src = big;
                         }
@@ -637,34 +758,46 @@ namespace LDD
                             src.Save(ms, ImageFormat.Png);
                             png = ms.ToArray();
                         }
+                        // 深色主题弹窗：白字深底在 Windows OCR 下首行容易丢；同时生成反相浅底版本作为兜底。
+                        if (src.Width > 4 && src.Height > 4)
+                        {
+                            try
+                            {
+                                using (var inv = new Bitmap(src.Width, src.Height, PixelFormat.Format32bppArgb))
+                                {
+                                    using (var g2 = Graphics.FromImage(inv))
+                                    using (var ia = new ImageAttributes())
+                                    {
+                                        ia.SetColorMatrix(new ColorMatrix(new[]
+                                        {
+                                            new float[] { -1, 0, 0, 0, 0 },
+                                            new float[] { 0, -1, 0, 0, 0 },
+                                            new float[] { 0, 0, -1, 0, 0 },
+                                            new float[] { 0, 0, 0, 1, 0 },
+                                            new float[] { 1, 1, 1, 0, 1 }
+                                        }));
+                                        g2.DrawImage(src, new Rectangle(0, 0, src.Width, src.Height),
+                                            0, 0, src.Width, src.Height, GraphicsUnit.Pixel, ia);
+                                    }
+                                    using (var ms2 = new MemoryStream())
+                                    {
+                                        inv.Save(ms2, ImageFormat.Png);
+                                        pngInv = ms2.ToArray();
+                                    }
+                                }
+                            }
+                            catch { pngInv = null; }
+                        }
                     }
                     finally { if (big != null) big.Dispose(); }
 
-                    var ras = new Windows.Storage.Streams.InMemoryRandomAccessStream();
-                    try
+                    string txt = OcrPng(e, png);
+                    if (pngInv != null && OcrScore(txt) < 30)
                     {
-                        using (var dw = new Windows.Storage.Streams.DataWriter(ras.GetOutputStreamAt(0)))
-                        {
-                            dw.WriteBytes(png);
-                            dw.StoreAsync().AsTask().GetAwaiter().GetResult();
-                            dw.FlushAsync().AsTask().GetAwaiter().GetResult();
-                            dw.DetachStream();
-                        }
-
-                        var decoder = Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(ras).AsTask().GetAwaiter().GetResult();
-                        var sb = decoder.GetSoftwareBitmapAsync().AsTask().GetAwaiter().GetResult();
-                        try
-                        {
-                            Windows.Media.Ocr.OcrResult result;
-                            lock (_ocrLock)
-                            {
-                                result = e.RecognizeAsync(sb).AsTask().GetAwaiter().GetResult();
-                            }
-                            return result == null ? "" : result.Text.Replace("\r", " ").Replace("\n", " ").Trim();
-                        }
-                        finally { (sb as IDisposable)?.Dispose(); }
+                        string txt2 = OcrPng(e, pngInv);
+                        if (OcrScore(txt2) > OcrScore(txt)) txt = txt2;
                     }
-                    finally { (ras as IDisposable)?.Dispose(); }
+                    return txt;
                 }
             }
             catch (Exception ex)
@@ -672,6 +805,63 @@ namespace LDD
                 Log.W("OCR 识别失败：" + ex.Message);
                 return "";
             }
+        }
+
+        private static int OcrScore(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return 0;
+            int chars = 0, lines = 1;
+            foreach (char c in s)
+            {
+                if (c == '\n') lines++;
+                else if (!char.IsWhiteSpace(c)) chars++;
+            }
+            // 行数权重更高：多识别出“发送者”一行比多识别几个正文错字更有价值。
+            return chars + lines * 12;
+        }
+
+        private static string OcrPng(Windows.Media.Ocr.OcrEngine e, byte[] png)
+        {
+            if (e == null || png == null || png.Length == 0) return "";
+            var ras = new Windows.Storage.Streams.InMemoryRandomAccessStream();
+            try
+            {
+                using (var dw = new Windows.Storage.Streams.DataWriter(ras.GetOutputStreamAt(0)))
+                {
+                    dw.WriteBytes(png);
+                    dw.StoreAsync().AsTask().GetAwaiter().GetResult();
+                    dw.FlushAsync().AsTask().GetAwaiter().GetResult();
+                    dw.DetachStream();
+                }
+                var decoder = Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(ras).AsTask().GetAwaiter().GetResult();
+                var sb = decoder.GetSoftwareBitmapAsync().AsTask().GetAwaiter().GetResult();
+                try
+                {
+                    Windows.Media.Ocr.OcrResult result;
+                    lock (_ocrLock)
+                    {
+                        result = e.RecognizeAsync(sb).AsTask().GetAwaiter().GetResult();
+                    }
+                    if (result == null) return "";
+                    // 保留行结构：多行 OCR 的首行通常是发送者/会话名，后续行是消息正文。
+                    if (result.Lines != null && result.Lines.Count > 0)
+                    {
+                        var sb2 = new StringBuilder();
+                        for (int li = 0; li < result.Lines.Count; li++)
+                        {
+                            string line = (result.Lines[li]?.Text ?? "").Trim();
+                            if (line.Length == 0) continue;
+                            if (sb2.Length > 0) sb2.Append('\n');
+                            sb2.Append(line);
+                        }
+                        if (sb2.Length > 0) return sb2.ToString().Trim();
+                    }
+                    return result.Text.Replace("\r", "\n").Replace("\n ", "\n").Trim();
+                }
+                finally { (sb as IDisposable)?.Dispose(); }
+            }
+            catch { return ""; }
+            finally { (ras as IDisposable)?.Dispose(); }
         }
 
         [DllImport("user32.dll")]

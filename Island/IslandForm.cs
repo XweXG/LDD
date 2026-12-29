@@ -17,7 +17,8 @@ namespace LDD
 {
     internal class IslandForm : Form
     {
-        internal enum Kind { Idle, Notify, Volume, Media, Game, Perf, Launch, Clean, Ai, NotifyMore, Portal, Device }
+        // ui205：Extract = 解压进度卡（ExtractHub 自动探测）。
+        internal enum Kind { Idle, Notify, Volume, Media, Game, Perf, Launch, Clean, Ai, NotifyMore, Portal, Device, Extract, Clock }
 
         // 全局单色强调色：只用一种近白色，所有波形/进度/图标不再出现彩色霓虹。
         private static readonly Color Mono = Color.FromArgb(238, 242, 248);
@@ -38,6 +39,21 @@ namespace LDD
         // ui196：全设备连接中心当前卡片与到场时间（设备专属图标动效从 _deviceAt 起算）。
         private DeviceItem _device;
         private long _deviceAt;
+        // ui205：解压进度捕获（ExtractHub -> Mods "extract"）。
+        private ExtractItem _extract;
+        private long _extractAt;
+        private Bitmap _extractIcon;
+        private string _extractIconKey = "";
+        private readonly SmoothValue _extractProgAnim = new SmoothValue(0);
+        // ui205：紧凑胶囊“不自动展开”策略 + 用户手动收起进行中任务后记住不再自动展开。
+        private Action<bool> _dndHandler;
+        private bool _manualCompactAi;
+        private string _manualCompactAiApp = "";
+        private string _manualCompactAiTask = "";
+        private bool _manualCompactMedia;
+        private string _manualCompactExtractKey = "";
+        private long _manualCompactDeviceAt;
+        private string _idleLayoutSig = "";
         private int _deviceHoldMs = 4000;
         private long _lastDevAnim;
         // ui180：预留的 AI 进度插件通道（xgwork-ai）状态：心跳超时、图标来源键、内容签名（心跳幂等用）。
@@ -47,6 +63,37 @@ namespace LDD
         // 灵动多开：主面板下方继续堆叠其它正在发生的内容，仍画在同一个
         // layered 窗口/同一块圆角壳里，不做第二个 Form，也不在动画中途换界面。
         private readonly List<Kind> _extras = new List<Kind>(3);
+        // ui209：音乐 + 传送门同时存在时的“双重多消息展开”不是一张壳里的主卡 + 摘要行，
+        // 而是各自完整的两张独立圆角卡（各自整壳、透明缝隙、各自渲染/热区），
+        // 从常驻胶囊同时向下滑出。_dualSecondary 记录副卡，显示顺序固定 Media 在上、Portal 在下。
+        private Kind _dualSecondary = Kind.Idle;
+        private const int DualGap = 8;
+        private Bitmap _dualBmpPrimary, _dualBmpSecondary;
+        private Rectangle _dualMediaPrevRect, _dualMediaPlayRect, _dualMediaNextRect, _dualMediaBarRect;
+        private Rectangle _dualPortalClearRect, _dualPortalMoreRect;
+        private readonly List<Rectangle> _dualPortalRows = new List<Rectangle>(3);
+        private readonly List<Rectangle> _dualPortalDelRects = new List<Rectangle>(3);
+        // ui212：双卡改走同一套连续弹簧几何状态（绝对物理坐标，单位 px）。
+        // 展开 / 收回 / 反向打断只切目标，不重建几何、不把进度归零，因此任何时刻
+        // 打断都能从当前真实位置和速度接续，不再跳回整卡尺寸再重演。
+        private const int DualPCx = 0, DualPTop = 1, DualPW = 2, DualPH = 3;
+        private const int DualSCx = 4, DualSTop = 5, DualSW = 6, DualSH = 7;
+        private readonly double[] _dualGeo = new double[8];
+        private readonly double[] _dualVel = new double[8];
+        private bool _dualAnimActive;
+        private bool _dualTargetOpen;
+        private bool _dualIdleOverlay;
+        private bool _dualAnimSpritesValid;
+        private int _dualSDelayMs;
+        // ui218：收回时顶卡稍晚启动，形成“底卡先缩回、顶卡再吸入”的反向错峰；
+        // 打断反向时短暂加强弹簧刚度，让速度连续但转向更利落。
+        private int _dualPDelayMs;
+        private int _dualRetargetBoostMs;
+        private double _dualAnimMs;
+        private Rectangle _dualIdleRect;
+        private readonly double[] _dualTgt = new double[8];
+        // 独立卡离屏渲染期间，告诉 DrawPortal 当前“可见尺寸”是卡片自己的尺寸，不是整岛矩形。
+        private int _detachCardW, _detachCardH;
         private readonly List<Kind> _idleBadgeKinds = new List<Kind>(3);
         private readonly List<Rectangle> _idleBadgeRects = new List<Rectangle>(3);
         private string _badgeKey = "";
@@ -81,9 +128,13 @@ namespace LDD
         private long _lastXgLinkStamp;
         private int _dwmRestores;
         private long _lastDwmRestore;
+        private long _lastDisplayRefresh;
         private long _lastDwmCheck;
         private uint _lastDwmPid;
         private long _lastCoverGuard;
+        // Xbox FSE 活跃时系统只合成一个应用窗口，桌面悬浮层会被隐藏；
+        // 此时停掉置顶争抢/取色守卫，退出 FSE 后立刻恢复，避免无意义 DWM 重排。
+        private bool _fseActive;
         private Nat.WinEventDelegate _foregroundProc;
         private IntPtr _foregroundHook = IntPtr.Zero;
         private long _lastFx;
@@ -106,6 +157,7 @@ namespace LDD
         private bool _hover;
         private double _ms = 1.0;        // 鼠标微缩放（悬停略放大 / 按下略缩小）
         private double _msTarget = 1.0;
+        private double _msVel;           // ui218：微缩放的连续速度，悬停进出中途可自然折返
         private long _lastAnim;
         private long _lastSpin;
         private int _lastShapeH;
@@ -118,6 +170,18 @@ namespace LDD
         private Rectangle _mediaPrevRect;
         private Rectangle _mediaNextRect;
         private bool _mediaPlayPressed;
+        // ui215：Windows 时钟（闹钟 / 计时器）镜像与卡面按钮热区
+        private ClockSnapshot _winClock = new ClockSnapshot();
+        private string _winClockSig = "";
+        private Rectangle _clockMainRect;
+        private Rectangle _clockSubRect;
+        private bool _clockMainPressed;
+        private bool _clockSubPressed;
+        private string _clockPressTag = "";
+        private long _clockRingSince;
+        private long _clockActionAt;
+        private bool _winClockSeen;
+        private int _winClockLocalHour = -1;
         private bool _mediaPrevPressed;
         private bool _mediaNextPressed;
         private bool _mediaScrubbing;
@@ -407,7 +471,7 @@ namespace LDD
 
         private bool _opaqueBg = true;
         private bool _materialOk = true;
-        private Font _fBold, _fNormal, _fSmall, _fBig, _fChip;
+        private Font _fBold, _fNormal, _fSmall, _fBig, _fChip, _fClockBig;
         private Bitmap _matBmp;
         private int _matW, _matH;
         private IslandTheme _appliedTheme = (IslandTheme)(-1);
@@ -469,6 +533,7 @@ namespace LDD
             _fSmall = new Font("Microsoft YaHei UI", 10f, FontStyle.Regular, GraphicsUnit.Pixel);
             _fChip = new Font("Microsoft YaHei UI", 8f, FontStyle.Regular, GraphicsUnit.Pixel);
             _fBig = new Font("Segoe UI", 26.67f, FontStyle.Bold, GraphicsUnit.Pixel);
+            _fClockBig = new Font("Segoe UI", 34f, FontStyle.Bold, GraphicsUnit.Pixel);
             _uiScale = UiScaleNow();
             _uiScaleApplied = _uiScale;
 
@@ -480,6 +545,12 @@ namespace LDD
             _stackScratch = new RenderScratch(Math.Max(400, CFG.C.Width + 80), 448);
 
             _busSubscription = Mods.Subscribe(OnBus);
+            _dndHandler = (on) =>
+            {
+                try { BeginInvoke((Action)(() => OnCompactEnvironmentChanged(on ? "系统免打扰已开启" : "系统免打扰已关闭"))); }
+                catch { }
+            };
+            try { DndWatch.Changed += _dndHandler; } catch { }
             // 传送门：启动时恢复上次暂存的文件索引（文件本身就在缓存目录里）。
             try { PortalHub.Load(); } catch (Exception ex) { Log.W("传送门初始化失败：" + ex.Message); }
             ApplyMode(true);
@@ -632,16 +703,35 @@ namespace LDD
                 _morphOldMainBase = 0;
             }
             catch (Exception ex) { Log.W("DPI 缓存重建失败：" + ex.Message); }
-            Log.W("UI 缩放已切换到 " + s.ToString("F2") + "（DeviceDpi=" + DeviceDpi + "）");
+            Log.W("UI 缩放已切换到 " + s.ToString("F2") + "（Dpi=" + (IsHandleCreated ? Nat.DpiOf(Handle) : DeviceDpi) + "）");
             return true;
         }
 
         private void ApplyDpiScaleNow(string why)
         {
+            RefreshDisplayLayout(why);
+        }
+
+        /// <summary>
+        /// ui217：动态分辨率 / 切全屏 / 远程桌面改分辨率后的统一重排。
+        /// 重新读取当前显示器尺寸与 DPI，按新工作区把岛重新居中贴顶，
+        /// 而不是沿用旧分辨率下的窗口位置与画布。
+        /// </summary>
+        private void RefreshDisplayLayout(string why)
+        {
             if (!IsHandleCreated || IsDisposed) return;
-            if (!RefreshUiScale()) return;
             try
             {
+                bool scaleChanged = RefreshUiScale();
+                _stableRect = Rectangle.Empty;
+                _lastVisualRect = Rectangle.Empty;
+                _pressDrawRect = Rectangle.Empty;
+                _layerWinRect = Rectangle.Empty;
+                _motion = false;
+                _growing = false;
+                _closePulse = false;
+                _pressActive = false;
+                _lastDwmRestore = 0;
                 ApplyMode(true);
                 RefreshBackdrop(true);
                 if (_layerMode)
@@ -650,8 +740,11 @@ namespace LDD
                     RenderLayer(VisualRect());
                 }
                 else InvalidateIsland();
+                EnsureTopmost(true);
+                Log.I("分辨率适配：" + why + " screen=" + MonitorArea() + " work=" + WorkArea()
+                    + " scale=" + _uiScale.ToString("F2") + (scaleChanged ? " dpi变" : ""));
             }
-            catch (Exception ex) { Log.W("DPI 切换重排失败(" + why + ")：" + ex.Message); }
+            catch (Exception ex) { Log.W("分辨率适配失败(" + why + ")：" + ex.Message); }
         }
 
         protected override void OnHandleDestroyed(EventArgs e)
@@ -734,10 +827,20 @@ namespace LDD
                 }
                 catch { }
             }
-            if (m.Msg == 0x007E || m.Msg == 0x031A || m.Msg == 0x031E)
+            if (m.Msg == 0x007E)
             {
-                string why = m.Msg == 0x007E ? "display-change"
-                    : (m.Msg == 0x031A ? "theme-change" : "dwm-composition");
+                // ui217：动态分辨率/切全屏/远程桌面改分辨率。必须重新读取当前显示器
+                // 尺寸与 DPI，按新工作区重新居中贴顶，而不是把旧窗口矩形原样提回去。
+                try
+                {
+                    if (IsHandleCreated && !IsDisposed)
+                        BeginInvoke(new Action(() => RefreshDisplayLayout("display-change")));
+                }
+                catch { }
+            }
+            else if (m.Msg == 0x031A || m.Msg == 0x031E)
+            {
+                string why = m.Msg == 0x031A ? "theme-change" : "dwm-composition";
                 try
                 {
                     if (IsHandleCreated && !IsDisposed)
@@ -864,7 +967,7 @@ namespace LDD
             catch (Exception ex) { Log.W("传送门拖出失败：" + ex.Message); }
             _portalDragging = false;
             _portalDragJustDone = true;
-            if (_kind == Kind.Portal) StartHold(12000);
+            if (_kind == Kind.Portal || IsDualNow) StartHold(12000);
             InvalidateIsland();
         }
 
@@ -1236,6 +1339,8 @@ namespace LDD
             if (disposing && _gestureBmp != null) { _gestureBmp.Dispose(); _gestureBmp = null; }
             if (disposing && _bgBmp != null) { _bgBmp.Dispose(); _bgBmp = null; }
             if (disposing) { try { _busSubscription?.Dispose(); } catch { } _busSubscription = null; }
+            if (disposing) { try { if (_dndHandler != null) DndWatch.Changed -= _dndHandler; } catch { } _dndHandler = null; }
+            if (disposing && _extractIcon != null) { try { _extractIcon.Dispose(); } catch { } _extractIcon = null; }
             if (disposing && _sheenBmp != null) { _sheenBmp.Dispose(); _sheenBmp = null; }
             if (disposing && _closeBmp != null) { _closeBmp.Dispose(); _closeBmp = null; }
             if (disposing && _closeNewFg != null) { _closeNewFg.Dispose(); _closeNewFg = null; }
@@ -1290,6 +1395,19 @@ namespace LDD
         private Rectangle WorkArea()
         {
             if (_virtualScreen) return new Rectangle(0, 0, _virtualW, _virtualH);
+            // ui217：直接问系统要窗口所在显示器的工作区，不依赖 WinForms 的
+            // Screen 缓存；动态分辨率改变后不会继续沿用旧尺寸。
+            try
+            {
+                if (IsHandleCreated)
+                {
+                    var mi = Nat.MonitorOfWork(Handle);
+                    var r = mi.rcWork;
+                    if (r.Width > 0 && r.Height > 0)
+                        return Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+                }
+            }
+            catch { }
             var scr = Screen.FromControl(this);
             return scr.WorkingArea;
         }
@@ -1297,6 +1415,17 @@ namespace LDD
         private Rectangle MonitorArea()
         {
             if (_virtualScreen) return new Rectangle(0, 0, _virtualW, _virtualH);
+            try
+            {
+                if (IsHandleCreated)
+                {
+                    var mi = Nat.MonitorOfWork(Handle);
+                    var r = mi.rcMonitor;
+                    if (r.Width > 0 && r.Height > 0)
+                        return Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+                }
+            }
+            catch { }
             var scr = Screen.FromControl(this);
             return scr.Bounds;
         }
@@ -1341,17 +1470,32 @@ namespace LDD
 
         private int IdleBaseHeight()
         {
-            // 常驻态单独缩一圈，不再和展开面板共用同一个 44px 高度。
-            // 下限 30 与设置页滑杆下限一致，避免滑到最小值时“没反应”。
-            return Math.Max(30, (int)Math.Round(CFG.C.Height * 0.86));
+            // ui204：常驻高度直接对应用户设定值，不再乘 0.86 再套 30 的地板。
+            // 旧实现里 Height 30–34 算出来 <30 会被地板夹回 30，滑杆拖到最小也不变；
+            // 0.86 系数也让滑杆读数和实际高度不一致。最小值统一为 Cfg.MinHeight(20)。
+            return Math.Max(Cfg.MinHeight, CFG.C.Height);
+        }
+
+        private int IdleLogicalWidth()
+        {
+            int w = IdleBaseWidth();
+            if (CFG.C.Mode == IslandMode.Notch) return w;
+            var items = CompactItems();
+            if (items.Count == 0) return w;
+            int n = Math.Min(3, items.Count);
+            bool overflow = items.Count > 3;
+            // 只横向拉长，高度不变：每个任务槽约占 7px，最多 3 个（左 1 + 右最多 2）。
+            int extra = 6 + n * 7 + Math.Max(0, n - 1) * 3 + (overflow ? 16 : 0);
+            int maxW = Math.Max(w, 240);
+            return Math.Min(maxW, w + extra);
         }
 
         private int IdleBaseWidth()
         {
-            // 配置里的“宽度”就是常驻胶囊宽度：用户把滑杆调到 200，常驻就该是 200，
-            // 不能再被旧下限反向撑开、和展开面板一样宽。展开宽度另行推导，
-            // 永远比常驻大，见 ExpandedWidth()。
-            return Math.Max(120, CFG.C.Width);
+            // 配置里的“宽度”就是常驻胶囊宽度：用户调多少，常驻就是多少，
+            // 展开宽度另行推导（ExpandedWidth()），永远比常驻大。
+            // ui204：下限跟随设置滑杆（Cfg.MinWidth=80），不再被 120 硬地板卡住。
+            return Math.Max(Cfg.MinWidth, CFG.C.Width);
         }
 
         /// <summary>
@@ -1405,7 +1549,11 @@ namespace LDD
                 catch { }
             }
             if (_virtualScreen && _virtualScale > 0f) return _virtualScale;
-            try { return Math.Max(0.75f, Math.Min(4f, DeviceDpi / 96f)); }
+            try
+            {
+                int dpi = IsHandleCreated ? Nat.DpiOf(Handle) : DeviceDpi;
+                return Math.Max(0.75f, Math.Min(4f, dpi / 96f));
+            }
             catch { return 1f; }
         }
 
@@ -1463,7 +1611,7 @@ namespace LDD
             // 展开态统一用 ExpandedWidth()：保证比常驻壳宽至少 64px，
             // 音量/AI/性能这些矮卡也不会再出现“比常驻还窄”的展开。
             logicalW = ExpandedWidth();
-            if (logicalH <= IdleBaseHeight() + 2) logicalW = IdleBaseWidth();
+            if (logicalH <= IdleBaseHeight() + 2) logicalW = IdleLogicalWidth();
 
             w = UiLen(logicalW);
             h = UiLen(logicalH);
@@ -1528,6 +1676,43 @@ namespace LDD
             return r;
         }
 
+        // ---------- ui209：音乐 + 传送门的双独立展开卡 ----------
+        // 只对 Media ↔ Portal 这一对启用；其它组合仍走原来的多开摘要行。
+        private static Kind DualPartnerFor(Kind primary, List<Kind> extras)
+        {
+            if (extras == null || extras.Count == 0) return Kind.Idle;
+            if (primary == Kind.Media && extras.Contains(Kind.Portal)) return Kind.Portal;
+            if (primary == Kind.Portal && extras.Contains(Kind.Media)) return Kind.Media;
+            return Kind.Idle;
+        }
+
+        private bool DualActive(Kind primary)
+        {
+            if (primary == Kind.Idle || _dualSecondary == Kind.Idle || primary == _dualSecondary) return false;
+            return (primary == Kind.Media && _dualSecondary == Kind.Portal) ||
+                   (primary == Kind.Portal && _dualSecondary == Kind.Media);
+        }
+
+        private bool IsDualNow => DualActive(_kind);
+
+        private void RefreshDualSecondary()
+        {
+            Kind d = DualPartnerFor(_kind, _extras);
+            if (_dualSecondary != d) _dualSecondary = d;
+        }
+
+        // 两张独立卡固定上下顺序：音乐在上、传送门在下；主副切换不再搬动卡片位置。
+        private int DualCardTop(Kind k)
+        {
+            if (!IsDualNow) return 0;
+            return k == Kind.Media ? 0 : BaseHeight(Kind.Media) + DualGap;
+        }
+
+        private Rectangle DualLogicalCardRect(Kind k)
+        {
+            return new Rectangle(0, DualCardTop(k), ExpandedWidth(), BaseHeight(k));
+        }
+
         private int BaseHeight(Kind k)
         {
             // ui201：刘海只有 Idle 是 3.45:1 半圆胶囊；任何展开卡都按「常驻胶囊」
@@ -1564,12 +1749,14 @@ namespace LDD
                 // 旧版固定 108 高，电池行的 124 门槛永远达不到，开关等于摆设。
                 case Kind.Perf: b = (CFG.C.BatteryUi && _perf != null && _perf.Battery >= 0) ? 134 : 108; break;
                 case Kind.Device: b = 112; break;
+                case Kind.Extract: b = 116; break;
+                case Kind.Clock: b = 112; break;
                 default: b = IdleBaseHeight(); break;
             }
             // 多任务态主卡切成“紧凑详情”：把大卡下方那条只为频谱/留白预留的
             // 空间收掉，让主卡和下方摘要行真的组成一叠，而不是一张 108px
             // 的空卡拖着一行小字。所有几何/命中仍从同一个 BaseHeight 推导。
-            if (_extras.Count > 0)
+            if (_extras.Count > 0 && _dualSecondary == Kind.Idle)
             {
                 if (k == Kind.Media) b = Math.Min(b, 88);
                 else if (k == Kind.Game) b = Math.Min(b, 78);
@@ -1597,6 +1784,8 @@ namespace LDD
                 case Kind.Perf: return 46;
                 case Kind.Portal: return 44;
                 case Kind.Device: return 56;
+                case Kind.Extract: return 48;
+                case Kind.Clock: return 46;
                 default: return 40;
             }
         }
@@ -1654,6 +1843,8 @@ namespace LDD
         {
             int h = BaseHeight(k);
             if (k == Kind.Idle) return h;
+            if (DualActive(k))
+                return BaseHeight(Kind.Media) + DualGap + BaseHeight(Kind.Portal);
             for (int i = 0; i < _extras.Count; i++)
                 if (_extras[i] != k) h += ExtraBlockHeight(_extras[i]);
             return h;
@@ -1701,7 +1892,7 @@ namespace LDD
                     App = "LDD",
                     Title = "暴力模式已接管",
                     Body = "非游戏后台已压制 · CPU/显卡已拉满 · 每 30 秒清一次 · 鼠标压屏幕顶端可拉回"
-                }, false);
+                }, false, "self");
             }
             catch (Exception ex) { Log.W("暴力模式开场卡失败：" + ex.Message); }
 
@@ -2327,6 +2518,7 @@ namespace LDD
         /// </summary>
         private bool RefreshBackdrop(bool force = false)
         {
+            if (_fseActive || XboxMode.IsActive) return false;
             if (!IsHandleCreated || !Visible || _hidden || CFG.C.Mode == IslandMode.Hidden) return false;
             if (!ThemePalette.UsesBackdrop(CFG.C.Theme)) return false;
             // 重采一次颜色要连材质带卡面缓存一起重烘（冷路径 20–80ms），
@@ -2335,7 +2527,7 @@ namespace LDD
             if (!force && _bgBmp != null && nowMs - _tintAt < 4000) return false;
             var b = VisualRect();
             if (b.Width < 20 || b.Height < 10) return false;
-            var screen = Screen.FromControl(this).Bounds;
+            var screen = MonitorArea();
             int pad = 18;
             var cap = Rectangle.Intersect(new Rectangle(b.Left - pad, b.Top - pad,
                 b.Width + pad * 2, b.Height + pad * 2), screen);
@@ -2413,7 +2605,7 @@ namespace LDD
         private void OnForegroundChanged(IntPtr hook, uint evt, IntPtr hwnd, int idObject,
             int idChild, uint thread, uint time)
         {
-            if (evt != 0x0003 || _hidden || !CFG.C.XgFlowCompat) return;
+            if (evt != 0x0003 || _hidden || !CFG.C.XgFlowCompat || _fseActive || XboxMode.IsActive) return;
             // 只有 XG Flow 真的在跑时才抬 z-order；普通窗口切换不折腾 DWM。
             if (!XgFlowCompat.Link.Running) return;
             try
@@ -2429,6 +2621,10 @@ namespace LDD
 
         internal void EnsureTopmost(bool force)
         {
+            // FSE 单窗口合成下任何 SetWindowPos(HWND_TOPMOST) 都只会被系统隐藏，
+            // 既抢不到画面又白白重排 DWM；退出 FSE 后由 ClockTick 恢复。
+            if (XboxMode.IsActive) { _fseActive = true; return; }
+            _fseActive = false;
             long now = Environment.TickCount64;
             if (!force && now - _lastTopmostApply < 2500) return;
             try
@@ -2503,7 +2699,8 @@ namespace LDD
 
         private void GuardTick(object s, EventArgs e)
         {
-            if (!IsHandleCreated || _hidden || !CFG.C.XgFlowCompat) return;
+            if (!IsHandleCreated || _hidden || _fseActive) return;
+            if (!CFG.C.XgFlowCompat) return;
             // 右键菜单开着时暂停置顶重排，否则 SetWindowPos 会把菜单顶掉。
             if (_menuOpen) return;
             long now = Environment.TickCount64;
@@ -2844,24 +3041,38 @@ namespace LDD
                 else if (_extras.Contains(Kind.Media)) RemoveExtra(Kind.Media);
                 else InvalidateIsland();
             }
+            // ui205：紧凑胶囊任务数变化（开始/结束/手动收回）时，常驻态只做横向伸缩。
+            if (_kind == Kind.Idle && CFG.C.Mode != IslandMode.Notch && !_morph && !_growing && !_motion)
+            {
+                string csig = CompactLayoutSig();
+                if (_idleLayoutSig.Length == 0) _idleLayoutSig = csig;
+                else if (csig != _idleLayoutSig)
+                {
+                    _idleLayoutSig = csig;
+                    RefreshIdleLayout();
+                    return;
+                }
+            }
             // 由动画时钟负责重绘时不要重复 Invalidate；动态卡统一按
             // 60fps 预算给 12ms 间隔，Idle 无内容才退到 120ms 静态守卫。
             if (_animRunning) return;
+            // ui209：双卡态里音乐暂停时整组是静态的，退到 120ms 静态守卫，避免 85fps 空烧两张完整卡。
+            bool dualStatic = IsDualNow && (_media == null || !_media.Playing);
             int iv;
             switch (_kind)
             {
                 case Kind.Idle:
                     // 无内容时常驻态是纯静态材质，不再为引导球/时钟做补帧；
                     // 只有右侧徽标或媒体动态存在时才保留 12ms 动态节拍。
-                    bool idleActive = ActiveContentKinds().Count > 0;
+                    bool idleActive = ActiveContentKinds().Count > 0 || CompactItems().Count > 0;
                     iv = idleActive ? 12 : 120;
                     break;
                 case Kind.Media:
                 case Kind.Game:
                 case Kind.Perf:
                 case Kind.Launch:
-                case Kind.Ai: iv = 12; break;
-                default: iv = 12; break;
+                case Kind.Ai: iv = dualStatic ? 120 : 12; break;
+                default: iv = dualStatic ? 120 : 12; break;
             }
             _fxInterval = iv;
             // 12ms 这一档必须配合 1ms 系统定时器精度，否则 WinForms Timer
@@ -2884,6 +3095,11 @@ namespace LDD
             };
             _menu.Items.Add("设置", null, (a, b) => BeginInvoke(new Action(UI.OpenSettings)));
             _menu.Items.Add("打开调试窗口", null, (a, b) => BeginInvoke(new Action(UI.OpenDebug)));
+            var xboxExit = new ToolStripMenuItem("退出 Xbox 模式并显示 LDD（Win+F11）", null,
+                (a, b) => { Log.I("托盘：请求退出 Xbox 模式"); XboxMode.RequestExit(); });
+            xboxExit.Visible = XboxMode.IsActive;
+            _menu.Opening += (s, e) => { xboxExit.Visible = XboxMode.IsActive; };
+            _menu.Items.Add(xboxExit);
             _menu.Items.Add("隐藏", null, (a, b) => { HideIsland(); });
             _menu.Items.Add("重启", null, (a, b) => { App.Restart(); });
             _menu.Items.Add("退出", null, (a, b) => { App.Quit(); });
@@ -2961,11 +3177,19 @@ namespace LDD
                     else _notifyOldCount = 0;
                     _notify = (NotifyItem)payload;
                     _notifyAt = nnow;
+                    bool compactN = CompactPolicyFor(Kind.Notify);
                     // 手机“已连接”是握手事件，不降级成副卡：即使用户正在游戏/媒体/
                     // 清理，也把这张品牌握手卡提到主位，保证连接瞬间一定能看到。
                     if (_notify.PhoneConnect && _kind != Kind.Notify && _kind != Kind.Volume)
                     {
                         Show(Kind.Notify, CFG.C.ExpandHoldMs);
+                        break;
+                    }
+                    // ui205：仅胶囊/免打扰策略下，新消息只在常驻胶囊右端显示消息图标+计数，不自动展开。
+                    if (compactN && _kind != Kind.Notify)
+                    {
+                        if (_kind == Kind.Idle) RefreshIdleLayout();
+                        else InvalidateIsland();
                         break;
                     }
                     if (_kind == Kind.Idle)
@@ -2997,6 +3221,10 @@ namespace LDD
                 {
                     bool wasPlaying = _media != null && _media.Playing;
                     var media = payload as MediaItem;
+                    bool sameTrackState = _media != null && media != null &&
+                        string.Equals(_media.Title ?? "", media.Title ?? "", StringComparison.Ordinal) &&
+                        string.Equals(_media.Artist ?? "", media.Artist ?? "", StringComparison.Ordinal) &&
+                        _media.Playing == media.Playing;
                     // IPC 的“演示曲目”不是真实媒体会话，必须有自己的寿命；
                     // 否则用户没有播放音乐时，岛会一直挂着这张媒体卡和音波图标。
                     _demoMediaAt = media != null && media.Artist == "IPC" && media.Title == "演示曲目"
@@ -3008,34 +3236,56 @@ namespace LDD
                     if (!hasTrack)
                     {
                         _media = null;
+                        _manualCompactMedia = false;
                         if (_kind == Kind.Media) DismissContent(Kind.Media, "音乐已停止");
                         else if (_extras.Contains(Kind.Media)) RemoveExtra(Kind.Media);
+                        else if (_kind == Kind.Idle) RefreshIdleLayout();
                         else InvalidateIsland();
                         break;
                     }
 
+                    // 换了曲目：之前“手动收起不再展开”的记忆作废，新歌按正常策略来。
+                    if (_manualCompactMedia && _media != null &&
+                        !string.Equals(_media.Title ?? "", media.Title ?? "", StringComparison.Ordinal))
+                        _manualCompactMedia = false;
                     _media = media;
                     _mediaAt = Environment.TickCount64;
+                    bool compactM = CompactPolicyFor(Kind.Media) || IsManualCompact(Kind.Media);
 
                     if (_kind == Kind.Media)
                     {
                         // 暂停时不再让面板自动计时消失，保留“已暂停”状态；
                         // 用户点播放键或点常驻媒体徽标都能回来。
-                        _showStart = Environment.TickCount64;
+                        // ui213：同一首歌/同一播放状态的 500ms 例行刷新不能重置停留计时，
+                        // 否则媒体卡会永远不自动收起。
+                        if (!sameTrackState) _showStart = Environment.TickCount64;
                         if (!media.Playing) _showHold = 0;
                         InvalidateIsland();
                     }
                     else if (media.Playing && CFG.C.MusicAutoExpand && _kind == Kind.Idle && !wasPlaying)
-                        Show(Kind.Media, 5000);
+                    {
+                        if (compactM) { RefreshIdleLayout(); }
+                        else Show(Kind.Media, 5000);
+                    }
                     else if (_kind != Kind.Idle)
-                        AddExtra(Kind.Media, 5000);
+                    {
+                        // ui213：媒体已经是副卡时只刷新画面，不重复 AddExtra（那会重置主卡停留计时）。
+                        if (!compactM && !_extras.Contains(Kind.Media)) AddExtra(Kind.Media, 5000);
+                        else InvalidateIsland();
+                    }
                     else
-                        InvalidateIsland(); // 暂停态在常驻胶囊里显示媒体徽标，点开即可恢复
+                    {
+                        RefreshIdleLayout(); // 暂停态/仅胶囊态在常驻胶囊里显示媒体图标，点开即可展开
+                    }
                     break;
                 }
                 case "spectrum":
                     _bands = (float[])payload;
-                    if (_kind == Kind.Media && CFG.C.SpectrumOn) InvalidateIsland();
+                    // ui208：展开媒体主卡/媒体副卡（如传送门+音乐双卡），以及常驻紧凑胶囊里媒体正在播放时，
+                    // 实时频谱都要驱动重绘。紧凑态 _kind 是 Idle，之前漏了这一支，导致胶囊右侧柱子画了一次就冻结。
+                    if (CFG.C.SpectrumOn && (_kind == Kind.Media || _extras.Contains(Kind.Media)
+                        || (_kind == Kind.Idle && _media != null && _media.Playing)))
+                        InvalidateIsland();
                     break;
                 case "game":
                     if (!CFG.C.GameWidget) return;
@@ -3190,6 +3440,11 @@ namespace LDD
                         _aiIconKey = "bmp:" + (ai.App ?? "").Trim().ToLowerInvariant();
                     }
                     bool aiLogImportant = !sameAi || _ai == null || _ai.State != ai.State || _ai.Phase != ai.Phase || _ai.Task != ai.Task || !ai.Working;
+                    // ui205：任务结束或换成了另一个任务时，作废“手动收起...”的记忆。
+                    if (_manualCompactAi && (!ai.Working || _ai == null
+                        || !string.Equals(_ai.App ?? "", ai.App ?? "", StringComparison.OrdinalIgnoreCase)
+                        || (_manualCompactAiTask.Length > 0 && (ai.Task ?? "").Length > 0 && _manualCompactAiTask != ai.Task)))
+                        _manualCompactAi = false;
                     _ai = ai;
                     _aiStart = Environment.TickCount64;
                     _aiTtlMs = Math.Max(0, ai.TtlMs);
@@ -3203,6 +3458,8 @@ namespace LDD
                     }
                     _aiProgAnim.Set(Math.Max(0, Math.Min(100, aiTarget)));
                     if (aiLogImportant) Log.I("岛收到 AI 状态：" + ai.App + " / " + ai.State + " / " + ai.Task + " / 进度 " + ai.Progress);
+                    bool compactAiPolicy = CompactPolicyFor(Kind.Ai);
+                    bool compactAi = compactAiPolicy || IsManualCompact(Kind.Ai);
                     if (ai.Foreground)
                     {
                         // 前台只是“轻状态”：AI 软件开着不等于有任务。这里不再
@@ -3210,15 +3467,34 @@ namespace LDD
                         // 常驻胶囊就永远顶着一张展开面板，既不是纯空白，也让
                         // 用户看到“怎么老是往下展开”。真正有任务（Working）
                         // 或刚完成（Done）时仍然照常展开。
-                        if (_kind == Kind.Ai) { StopHold(); _showHold = 0; Kick(); }
+                        if (_kind == Kind.Ai) { StopHold(); _showHold = 0; Kick(); if (compactAi) InvalidateIsland(); }
+                        else if (ai.Working && compactAi)
+                        {
+                            // ui205：仅胶囊/免打扰/手动收起 → 只在常驻胶囊两端显示运行图标。
+                            if (_kind == Kind.Idle) RefreshIdleLayout(); else InvalidateIsland();
+                        }
                         else if (ai.Working) Show(Kind.Ai, 0);
-                        else if (ai.Done || ai.Failed) Show(Kind.Ai, 9000);
-                        else if (_kind == Kind.Idle) InvalidateIsland();
+                        else if (ai.Done || ai.Failed)
+                        {
+                            if (compactAiPolicy)
+                            {
+                                if (_kind == Kind.Idle) RefreshIdleLayout(); else InvalidateIsland();
+                            }
+                            else Show(Kind.Ai, 9000);
+                        }
+                        else if (_kind == Kind.Idle)
+                        {
+                            if (compactAiPolicy) RefreshIdleLayout(); else InvalidateIsland();
+                        }
                     }
                     else if (ai.Working)
                     {
                         // 工作期间常驻显示，不设停留计时；完成事件会把它收成任务列表。
-                        if (_kind == Kind.Ai)
+                        if (compactAi && _kind != Kind.Ai)
+                        {
+                            if (_kind == Kind.Idle) RefreshIdleLayout(); else InvalidateIsland();
+                        }
+                        else if (_kind == Kind.Ai)
                         {
                             StopHold(); _showHold = 0;
                             // ui183：导出完成(100px) → 再次开始导出(104px) 时 BaseHeight 会变。
@@ -3234,15 +3510,23 @@ namespace LDD
                     }
                     else if (ai.Done || ai.Failed)
                     {
-                        Show(Kind.Ai, 9000);
+                        if (compactAiPolicy)
+                        {
+                            if (_kind == Kind.Ai) DismissContent(Kind.Ai, "AI 任务完成（仅胶囊）");
+                            else if (_kind == Kind.Idle) RefreshIdleLayout();
+                            else InvalidateIsland();
+                        }
+                        else Show(Kind.Ai, 9000);
                     }
                     else if (_kind == Kind.Idle)
                     {
-                        Show(Kind.Ai, 3600);
+                        if (compactAiPolicy) RefreshIdleLayout();
+                        else Show(Kind.Ai, 3600);
                     }
                     else if (_kind != Kind.Ai)
                     {
-                        AddExtra(Kind.Ai, 3600);
+                        if (!compactAiPolicy) AddExtra(Kind.Ai, 3600);
+                        else InvalidateIsland();
                     }
                     else InvalidateIsland();
                     Log.I("岛切换 AI 面板，kind=" + _kind);
@@ -3261,6 +3545,7 @@ namespace LDD
                     _device = di;
                     _deviceAt = dnow;
                     _deviceHoldMs = dhold;
+                    bool compactD = CompactPolicyFor(Kind.Device) || IsManualCompact(Kind.Device);
                     bool closing = _collapsePending || _closePulse || _hidden || _slideOut;
                     // ui199：U 盘插入会同时触发 Windows“自动播放”通知，旧逻辑只让手机/音频
                     // 越过 Notify，U 盘连接被塞进 AddExtra 后被通知卡吞掉，表现为“插上不弹、
@@ -3268,6 +3553,12 @@ namespace LDD
                     bool critical = di.Connected && (di.Category == "phone" || di.Category == "audio"
                         || di.Category == "storage" || di.EventKind == "lowbattery");
                     Log.I("岛收到设备事件：" + di.EventKind + " / " + di.Name + " [" + di.Category + "/" + di.Glyph + "] kind=" + _kind + " same=" + sameDeviceCard);
+                    if (compactD && _kind != Kind.Device)
+                    {
+                        // ui205：仅胶囊/免打扰 → 只在常驻胶囊端显示设备图标（带电量），不自动展开连接卡。
+                        if (_kind == Kind.Idle) RefreshIdleLayout(); else InvalidateIsland();
+                        break;
+                    }
                     if (_kind == Kind.Device && !closing)
                     {
                         // 同类型卡（或连点/连续设备事件）就地换内容，不把壳收回去重展，保证跟手。
@@ -3286,6 +3577,122 @@ namespace LDD
                     else
                     {
                         AddExtra(Kind.Device, dhold);
+                    }
+                    break;
+                }
+                case "extract":
+                {
+                    var ex = payload as ExtractItem;
+                    if (ex == null) return;
+                    long enow = Environment.TickCount64;
+                    bool sameEx = _extract != null && string.Equals(_extract.Key ?? "", ex.Key ?? "", StringComparison.OrdinalIgnoreCase);
+                    if (!sameEx)
+                    {
+                        if (_manualCompactExtractKey.Length > 0 && !string.Equals(_manualCompactExtractKey, ex.Key ?? "", StringComparison.OrdinalIgnoreCase))
+                            _manualCompactExtractKey = "";
+                    }
+                    _extract = ex;
+                    _extractAt = enow;
+                    // 应用图标（文件 → 位图）；同一任务沿用，换任务换图标。
+                    string ikey = (ex.App ?? "") + "|" + (ex.ExePath ?? "") + "|" + ex.Pid;
+                    if (!sameEx || _extractIcon == null || _extractIconKey != ikey)
+                    {
+                        Bitmap nb = AiLaunchHub.LoadIcon(ex.App, ex.ExePath);
+                        if (_extractIcon != null) { try { _extractIcon.Dispose(); } catch { } }
+                        _extractIcon = nb;
+                        _extractIconKey = nb != null ? ikey : "";
+                    }
+                    _extractProgAnim.Set(ex.Percent >= 0 ? Math.Max(0, Math.Min(100, ex.Percent)) : 0);
+
+                    if (ex.Working)
+                    {
+                        bool compactE = CompactPolicyFor(Kind.Extract) || IsManualCompact(Kind.Extract);
+                        if (_kind == Kind.Extract)
+                        {
+                            StopHold(); _showHold = 0;
+                            Kick();
+                            InvalidateIsland();
+                        }
+                        else if (compactE)
+                        {
+                            // ui205：解压默认只在常驻胶囊两端显示压缩包图标+百分比，不抢屏。
+                            if (_kind == Kind.Idle) RefreshIdleLayout(); else InvalidateIsland();
+                        }
+                        else if (_kind == Kind.Idle)
+                        {
+                            Show(Kind.Extract, 0);
+                        }
+                        else
+                        {
+                            // 正展开着别的卡：不硬抢主位，等收起后以紧凑图标呈现。
+                            InvalidateIsland();
+                        }
+                        Log.I("岛收到解压进度：" + ex.App + " " + ex.Archive + " " + (ex.Percent >= 0 ? ex.Percent + "%" : "进度未知") + " kind=" + _kind);
+                        break;
+                    }
+
+                    // 结束（Done / 已停止）
+                    if (_kind == Kind.Extract)
+                    {
+                        DismissContent(Kind.Extract, ex.EndNote.Length > 0 ? ex.EndNote : "解压结束");
+                    }
+                    else if (!CompactPolicyFor(Kind.Extract) && ex.Done && _kind == Kind.Idle && !IsManualCompact(Kind.Extract))
+                    {
+                        // 极快的解压可能只来得及发一条完成事件：展开完成卡短暂停留一下。
+                        Show(Kind.Extract, 4200);
+                    }
+                    else
+                    {
+                        if (_kind == Kind.Idle) RefreshIdleLayout(); else InvalidateIsland();
+                    }
+                    Log.I("岛收到解压结束：" + ex.App + " " + ex.EndNote + " " + (ex.Percent >= 0 ? ex.Percent + "%" : "进度未知") + " kind=" + _kind);
+                    break;
+                }
+                case "clock":
+                {
+                    var snap = payload as ClockSnapshot;
+                    if (snap == null) break;
+                    var prev = _winClock ?? new ClockSnapshot();
+                    long nowFt = ClockHub.NowFileTimeMs;
+                    bool ringNow = snap.RingingTimer != null || snap.RingingAlarm != null;
+                    bool ringPrev = prev.RingingTimer != null || prev.RingingAlarm != null;
+                    bool runNow = HasRunningTimer(snap, nowFt);
+                    bool runPrev = HasRunningTimer(prev, nowFt);
+                    bool activeNow = ClockCompactActive(snap, nowFt);
+                    bool activePrev = _winClockSeen && ClockCompactActive(prev, nowFt);
+                    _winClock = snap;
+                    _winClockSeen = true;
+                    bool hasTimer = snap.PrimaryTimer(nowFt) != null;
+                    if (ringNow && !ringPrev)
+                    {
+                        _clockRingSince = Environment.TickCount64;
+                        Show(Kind.Clock, 0);
+                    }
+                    else if (!ringNow && runNow && !runPrev)
+                    {
+                        // 计时器刚开始（或从暂停恢复）：像流体云一样自动展开，运行期间保留在岛上。
+                        if (_kind == Kind.Idle || _kind == Kind.Clock) Show(Kind.Clock, 0);
+                        else { if (_kind == Kind.Idle) RefreshIdleLayout(); else InvalidateIsland(); }
+                    }
+                    else if (!activeNow && _kind == Kind.Clock)
+                    {
+                        DismissContent(Kind.Clock, "计时器已结束");
+                    }
+                    else
+                    {
+                        if (_kind == Kind.Clock)
+                        {
+                            if (ringNow || runNow) StopHold();
+                            else StartHold(8000);
+                            InvalidateIsland();
+                        }
+                        else if (_kind == Kind.Idle)
+                        {
+                            if (activeNow != activePrev) RefreshIdleLayout();
+                            else InvalidateIsland();
+                        }
+                        else if (_extras.Contains(Kind.Clock)) InvalidateIsland();
+                        else if (activeNow && hasTimer && _kind == Kind.Clock) InvalidateIsland();
                     }
                     break;
                 }
@@ -3338,6 +3745,20 @@ namespace LDD
         /// 调试探针：返回当前媒体卡真正会画出来的位置/时长（含播放外推），
         /// 用来和 SMTC 原始时间轴对账，验证“时间和声音对不上”。
         /// </summary>
+        internal string CompactDebug()
+        {
+            var items = CompactItems();
+            string its = "";
+            for (int i = 0; i < items.Count; i++) its += items[i].Kind + ":" + items[i].Text + (i + 1 < items.Count ? "," : "");
+            return "kind=" + _kind + " | mode=" + CFG.C.Mode + " | idleW=" + IdleBaseWidth() + " | idleLogicalW=" + IdleLogicalWidth() +
+                   " | idleH=" + IdleBaseHeight() + " | items=[" + its + "] | dnd=" + (DndWatch.IsActive ? "on(" + DndWatch.Source + ")" : "off") +
+                   " | compactOnly=" + CFG.C.CompactOnly + " | followDnd=" + CFG.C.CompactFollowDnd +
+                   " | policy={notify:" + CompactPolicyFor(Kind.Notify) + ",device:" + CompactPolicyFor(Kind.Device) +
+                   ",media:" + CompactPolicyFor(Kind.Media) + ",ai:" + CompactPolicyFor(Kind.Ai) + ",extract:" + CompactPolicyFor(Kind.Extract) + "}" +
+                   " | manual={ai:" + _manualCompactAi + ",media:" + _manualCompactMedia + ",extract:" + (_manualCompactExtractKey.Length > 0) + ",device:" + (_manualCompactDeviceAt > 0) + "}" +
+                   " | hitRects=" + _idleBadgeRects.Count;
+        }
+
         internal string MediaDebug()
         {
             var m = _media;
@@ -3347,10 +3768,26 @@ namespace LDD
             if (m.DurationMs > 0) pos = Math.Max(0, Math.Min(m.DurationMs, pos));
             return m.Title + "|pos=" + pos + "|dur=" + m.DurationMs +
                    "|" + (m.Playing ? "playing" : "paused") + "|at=" + _mediaAt +
+                   "|canSeek=" + m.CanSeek +
                    "|src=" + AudioHub.DurationSource +
                    "|dev=" + AudioHub.SpectrumDevice + "|rebuild=" + AudioHub.SpectrumRebuilds +
                    "|fft=" + AudioHub.FftCount + "|peak=" + AudioHub.BandsPeak.ToString("0.000") +
-                   "|bands=" + _bands.Length + "/" + (BandsMax()) ;
+                   "|raw=" + AudioHub.RawPeak.ToString("0.0000") + "|feed=" + AudioHub.FeedCalls + "|fmt=" + AudioHub.FeedFormat +
+                   "|bands=" + _bands.Length + "/" + (BandsMax()) +
+                   "|bandsv=" + BandsDump() ;
+        }
+
+        private string BandsDump()
+        {
+            var b = _bands;
+            if (b == null || b.Length == 0) return "";
+            var sb = new System.Text.StringBuilder();
+            for (int i = 0; i < b.Length; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append(b[i].ToString("0.00"));
+            }
+            return sb.ToString();
         }
 
         private float BandsMax()
@@ -3569,6 +4006,38 @@ namespace LDD
             return _deviceAt > 0 && now - _deviceAt < Math.Max(2500, _deviceHoldMs + 800);
         }
 
+        private static bool HasRunningTimer(ClockSnapshot s, long nowFileTimeMs)
+        {
+            if (s == null || s.Timers == null) return false;
+            for (int i = 0; i < s.Timers.Count; i++)
+                if (s.Timers[i].IsRunning && s.Timers[i].RemainingMs(nowFileTimeMs) > 0) return true;
+            return false;
+        }
+
+        private static bool ClockCompactActive(ClockSnapshot s, long nowFileTimeMs)
+        {
+            if (s == null) return false;
+            if (s.RingingTimer != null || s.RingingAlarm != null) return true;
+            if (s.PrimaryTimer(nowFileTimeMs) != null) return true;
+            ClockAlarmItem a;
+            DateTime next = s.NextAlarmAt(DateTime.Now, out a);
+            if (a != null)
+            {
+                double hrs = (next - DateTime.Now).TotalHours;
+                if (hrs >= -0.02 && hrs <= 10.0) return true;
+            }
+            return false;
+        }
+
+        private bool ClockShouldStayExpanded()
+        {
+            if (_kind != Kind.Clock) return false;
+            var s = _winClock;
+            if (s == null) return false;
+            long nowFt = ClockHub.NowFileTimeMs;
+            return s.RingingTimer != null || s.RingingAlarm != null || HasRunningTimer(s, nowFt);
+        }
+
         private List<Kind> ActiveContentKinds()
         {
             var list = new List<Kind>(5);
@@ -3577,8 +4046,10 @@ namespace LDD
             // 提醒暂存的东西还没取走。
             if (PortalHub.Count > 0) list.Add(Kind.Portal);
             if (_media != null && !string.IsNullOrWhiteSpace(_media.Title)) list.Add(Kind.Media);
+            if (ClockCompactActive(_winClock, ClockHub.NowFileTimeMs)) list.Add(Kind.Clock);
             if (_ai != null && (_ai.Working || ((_ai.Done || _ai.Failed) && (_kind == Kind.Ai || now - _aiStart < 120000))))
                 list.Add(Kind.Ai);
+            if (_extract != null && _extract.Working) list.Add(Kind.Extract);
             if (DeviceActive(now)) list.Add(Kind.Device);
             // 游戏 FPS 是“常驻徽标 + 点开查看”的按需卡，不属于会一直占着
             // 副卡槽的进行中内容；否则任何通知/媒体展开时都会自动叠一张
@@ -3596,8 +4067,203 @@ namespace LDD
                 case Kind.Ai: return _ai != null && (_ai.Working || _ai.Foreground);
                 case Kind.Game: return _game != null && !string.IsNullOrWhiteSpace(_game.Name);
                 case Kind.Device: return DeviceActive(Environment.TickCount64);
+                case Kind.Extract: return _extract != null && _extract.Working;
+                case Kind.Portal: return PortalHub.Count > 0;
+                case Kind.Clock: return ClockCompactActive(_winClock, ClockHub.NowFileTimeMs);
                 default: return false;
             }
+        }
+
+        // ===================== ui205：紧凑胶囊 / 不自动展开策略 =====================
+
+        /// <summary>分类自定义策略：0=跟随总开关（含跟随系统免打扰），1=始终仅胶囊，2=始终自动展开。</summary>
+        private bool CompactPolicyFor(Kind k)
+        {
+            int mode;
+            switch (k)
+            {
+                case Kind.Notify: mode = CFG.C.CompactNotifyMode; break;
+                case Kind.Device: mode = CFG.C.CompactDeviceMode; break;
+                case Kind.Media: mode = CFG.C.CompactMediaMode; break;
+                case Kind.Ai: mode = CFG.C.CompactAiMode; break;
+                case Kind.Extract: mode = CFG.C.CompactExtractMode; break;
+                default: return false;
+            }
+            if (mode == 1) return true;
+            if (mode == 2) return false;
+            if (CFG.C.CompactOnly) return true;
+            if (CFG.C.CompactFollowDnd && DndWatch.IsActive) return true;
+            return false;
+        }
+
+        private bool IsManualCompact(Kind k)
+        {
+            switch (k)
+            {
+                case Kind.Ai:
+                    if (!_manualCompactAi) return false;
+                    if (_ai == null || !_ai.Working) { _manualCompactAi = false; return false; }
+                    if (!string.Equals(_ai.App ?? "", _manualCompactAiApp ?? "", StringComparison.OrdinalIgnoreCase))
+                    { _manualCompactAi = false; return false; }
+                    if (_manualCompactAiTask.Length > 0 && _ai.Task.Length > 0 && _manualCompactAiTask != _ai.Task)
+                    { _manualCompactAi = false; return false; }
+                    return true;
+                case Kind.Media:
+                    if (!_manualCompactMedia) return false;
+                    if (_media == null || string.IsNullOrWhiteSpace(_media.Title)) { _manualCompactMedia = false; return false; }
+                    return true;
+                case Kind.Extract:
+                    if (_manualCompactExtractKey.Length == 0) return false;
+                    if (_extract == null || !_extract.Working || !string.Equals(_extract.Key, _manualCompactExtractKey, StringComparison.OrdinalIgnoreCase))
+                    { _manualCompactExtractKey = ""; return false; }
+                    return true;
+                case Kind.Device:
+                    if (_manualCompactDeviceAt <= 0) return false;
+                    if (_device == null || _manualCompactDeviceAt != _deviceAt) { _manualCompactDeviceAt = 0; return false; }
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>用户在展开态把进行中的任务手动收回：记住这一条，后续心跳/进度更新不再自动展开。</summary>
+        private void RememberManualCompact(Kind k)
+        {
+            switch (k)
+            {
+                case Kind.Ai:
+                    if (_ai != null && _ai.Working)
+                    {
+                        _manualCompactAi = true;
+                        _manualCompactAiApp = _ai.App ?? "";
+                        _manualCompactAiTask = _ai.Task ?? "";
+                        Log.I("紧凑记忆：手动收回 AI 任务 " + _manualCompactAiApp + " / " + _manualCompactAiTask);
+                    }
+                    break;
+                case Kind.Media:
+                    if (_media != null && _media.Playing) { _manualCompactMedia = true; Log.I("紧凑记忆：手动收回媒体卡"); }
+                    break;
+                case Kind.Extract:
+                    if (_extract != null && _extract.Working)
+                    {
+                        _manualCompactExtractKey = _extract.Key ?? "";
+                        Log.I("紧凑记忆：手动收回解压卡 " + _extract.App + " / " + _extract.Archive);
+                    }
+                    break;
+                case Kind.Device:
+                    if (_device != null && _device.Connected) { _manualCompactDeviceAt = _deviceAt; Log.I("紧凑记忆：手动收回设备卡 " + _device.Name); }
+                    break;
+            }
+        }
+
+        private void ClearManualCompact(Kind k)
+        {
+            switch (k)
+            {
+                case Kind.Ai: _manualCompactAi = false; _manualCompactAiApp = ""; _manualCompactAiTask = ""; break;
+                case Kind.Media: _manualCompactMedia = false; break;
+                case Kind.Extract: _manualCompactExtractKey = ""; break;
+                case Kind.Device: _manualCompactDeviceAt = 0; break;
+            }
+        }
+
+        /// <summary>设置页改了紧凑开关 / 系统免打扰变化 / 外部 IPC 刷新时调用。</summary>
+        internal void OnCompactEnvironmentChanged(string why)
+        {
+            try
+            {
+                DndWatch.Refresh();
+                Log.I("紧凑策略变更：" + (why ?? "") + " dnd=" + DndWatch.IsActive +
+                      " compactOnly=" + CFG.C.CompactOnly + " followDnd=" + CFG.C.CompactFollowDnd);
+                if (_kind == Kind.Idle) RefreshIdleLayout();
+                else InvalidateIsland();
+            }
+            catch { }
+        }
+
+        /// <summary>常驻态宽度变了（开始/结束紧凑图标、免打扰切换）时横向伸缩，高度不变。</summary>
+        private void RefreshIdleLayout()
+        {
+            if (CFG.C.Mode == IslandMode.Notch || _kind != Kind.Idle || _hidden || _slideOut)
+            {
+                InvalidateIsland();
+                return;
+            }
+            var from = CurrentVisualRect();
+            var to = CalcRect(IdleBaseHeight(), false);
+            _idleLayoutSig = CompactLayoutSig();
+            if (Math.Abs(from.Width - to.Width) <= 1 && Math.Abs(from.Height - to.Height) <= 1)
+            {
+                InvalidateIsland();
+                return;
+            }
+            StartPulse(from, to, 1.0, null, -1, Math.Max(150, Math.Min(240, CFG.C.AnimMs)));
+        }
+
+        /// <summary>常驻紧凑胶囊两端要展示的运行中任务；最多 3 个，其余折叠成 +N。</summary>
+        private List<(Kind Kind, string Text, string Tip)> CompactItems()
+        {
+            var list = new List<(Kind, string, string)>(4);
+            if (CFG.C.Mode == IslandMode.Notch) return list;
+            long now = Environment.TickCount64;
+            if (_ai != null && _ai.Working)
+            {
+                int p = _ai.Progress;
+                string t = p >= 0 ? Math.Max(0, Math.Min(100, p)) + "%" : "";
+                list.Add((Kind.Ai, t, "AI 运行中：" + (_ai.App ?? "") + (t.Length > 0 ? " " + t : "")));
+            }
+            if (_extract != null && _extract.Working)
+            {
+                string t = _extract.Percent >= 0 ? Math.Max(0, Math.Min(100, _extract.Percent)) + "%" : "";
+                list.Add((Kind.Extract, t, "正在解压：" + (_extract.Archive ?? "") + (t.Length > 0 ? " " + t : "")));
+            }
+            if (_media != null && !string.IsNullOrWhiteSpace(_media.Title))
+                list.Add((Kind.Media, _media.Playing ? "eq" : "pause", (_media.Playing ? "正在播放：" : "已暂停：") + _media.Title));
+            long clockNowFt = ClockHub.NowFileTimeMs;
+            if (ClockCompactActive(_winClock, clockNowFt))
+            {
+                var rt = _winClock.RingingTimer;
+                var ra = _winClock.RingingAlarm;
+                var ct = _winClock.PrimaryTimer(clockNowFt);
+                string ctText; string ctTip;
+                if (rt != null || ra != null)
+                {
+                    ctText = "响铃";
+                    ctTip = ra != null && rt == null
+                        ? "闹钟响铃中：" + (string.IsNullOrWhiteSpace(ra.Name) ? "时间到" : ra.Name)
+                        : "计时器响铃中：" + (string.IsNullOrWhiteSpace(rt.Name) ? "时间到" : rt.Name);
+                }
+                else if (ct != null)
+                {
+                    ctText = ClockHub.FormatRemaining(ct.RemainingMs(clockNowFt), ct.IsRunning);
+                    ctTip = "计时器：" + (string.IsNullOrWhiteSpace(ct.Name) ? "计时" : ct.Name) + (ct.IsPaused ? "（已暂停）" : " " + ctText);
+                }
+                else
+                {
+                    ClockAlarmItem ca;
+                    DateTime next = _winClock.NextAlarmAt(DateTime.Now, out ca);
+                    ctText = ca != null ? string.Format("{0:00}:{1:00}", ca.Hour, ca.Minute) : "";
+                    ctTip = ca != null ? "下一个闹钟：" + ClockHub.AlarmLabel(ca, DateTime.Now) : "时钟";
+                }
+                list.Add((Kind.Clock, ctText, ctTip));
+            }
+            if (_device != null && _device.Connected && _deviceAt > 0)
+            {
+                string t = _device.Battery >= 0 ? _device.Battery + "%" : "";
+                list.Add((Kind.Device, t, "已连接：" + (_device.Name ?? "设备") + (t.Length > 0 ? " 电量 " + t : "")));
+            }
+            if (PortalHub.Count > 0)
+                list.Add((Kind.Portal, PortalHub.Count.ToString(), "传送门暂存 " + PortalHub.Count + " 个文件"));
+            if (_notify != null && now - _notifyAt < 15000)
+                list.Add((Kind.Notify, Math.Max(1, _notifyOldCount + 1).ToString(), "新消息：" + (_notify.App ?? "")));
+            return list;
+        }
+
+        private string CompactLayoutSig()
+        {
+            var items = CompactItems();
+            var sb = new System.Text.StringBuilder();
+            for (int i = 0; i < items.Count; i++) sb.Append((int)items[i].Kind).Append(',');
+            return sb.ToString();
         }
 
         /// <summary>
@@ -3613,18 +4279,30 @@ namespace LDD
             // 只有媒体、AI、通知三类真正“同时发生”的动态才做灵动多开；游戏卡是按需查看，不占副卡槽。
             if (primary == Kind.Perf || primary == Kind.Clean || primary == Kind.Launch || primary == Kind.Volume)
                 return;
-            // 传送门是一块纯粹的文件托盘，展开时不往下面挂别的副卡，
-            // 避免“拖文件”时被媒体/通知行挤高、挤乱。
+            // ui208：音乐（播放/暂停）与传送门同时存在时，走双重多消息展开——
+            // 传送门做主卡时，媒体作为副卡一起下滑；反向由下方活动列表补进 Portal 副卡。
             if (primary == Kind.Portal)
+            {
+                if (_media != null && !string.IsNullOrWhiteSpace(_media.Title)) _extras.Add(Kind.Media);
                 return;
+            }
             if (primary == Kind.Device)
+                return;
+            // 解压卡展开时也不挂副卡：进度卡信息密度高，避免被其它行挤高。
+            if (primary == Kind.Extract)
                 return;
             var active = ActiveContentKinds();
             for (int i = 0; i < active.Count && _extras.Count < 3; i++)
             {
                 if (active[i] == primary) continue;
-                // 传送门只做常驻徽标 / 主卡，不占副卡槽：它不是一个“正在发生”的事件。
-                if (active[i] == Kind.Portal) continue;
+                // ui208：媒体做主卡时，传送门暂存文件作为一张副卡一起下滑；
+                // 其余主卡仍不挂传送门副卡，避免拖文件时被无关卡片挤高。
+                if (active[i] == Kind.Portal)
+                {
+                    if (primary == Kind.Media) _extras.Add(Kind.Portal);
+                    continue;
+                }
+                if (active[i] == Kind.Extract) continue; // 解压只在紧凑胶囊/主卡展示
                 // 即将被替换的旧主内容，只有还在进行中才留成副行；
                 // AI 已完成 / 通知已展示过的不允许在下一块面板里“复活”。
                 if (active[i] == oldPrimary && !IsContentOngoing(active[i])) continue;
@@ -3655,17 +4333,29 @@ namespace LDD
                 _extras.Add(k);
             }
             int oldH = from.Height;
+            RefreshDualSecondary();
             int newH = HeightFor(_kind);
             _showStart = Environment.TickCount64;
             _showHold = Math.Max(_showHold, holdMs);
             if (!exists && UiLen(newH) > oldH + 2)
             {
                 var target = CalcRect(newH, false);
-                int focus = _extras.IndexOf(k);
-                StartPulse(from, target, 1.10, null, focus, 0, oldSnap);
-                oldSnap = null;
-                _t = 0; _expanding = true;
-                if (holdMs > 0 && !_hover) StartHold(holdMs);
+                if (DualActive(_kind) && !_dualAnimActive)
+                {
+                    // ui212：单卡展开途中第二张卡到达：从当前真实卡面尺寸接续，底卡弹簧钻出。
+                    if (oldSnap != null) { try { oldSnap.Dispose(); } catch { } oldSnap = null; }
+                    StartDualOpen(from, true, null);
+                    _t = 0; _expanding = true;
+                    if (holdMs > 0 && !_hover) StartHold(holdMs);
+                }
+                else
+                {
+                    int focus = _extras.IndexOf(k);
+                    StartPulse(from, target, 1.10, null, focus, 0, oldSnap);
+                    oldSnap = null;
+                    _t = 0; _expanding = true;
+                    if (holdMs > 0 && !_hover) StartHold(holdMs);
+                }
             }
             else
             {
@@ -3715,6 +4405,7 @@ namespace LDD
                 catch (Exception ex) { Log.W("删除副卡快照失败：" + ex.Message); }
             }
             bool removed = _extras.Remove(k);
+            RefreshDualSecondary();
             if (!removed)
             {
                 if (oldSnap != null) { try { oldSnap.Dispose(); } catch { } }
@@ -3815,6 +4506,7 @@ namespace LDD
             if (holdMs > 0) holdMs = HoldMs(holdMs);
             if (_gestureMorph || _gestureAnimating) CancelGestureMorph();
             Kind oldKind = _kind;
+            bool wasDualBefore = oldKind != Kind.Idle && DualActive(oldKind);
             if (k == Kind.Clean) Log.I("Show clean：old=" + oldKind + " hidden=" + _hidden + " extras=" + _extras.Count);
             var fromRect = CurrentVisualRect();
             int oldH = fromRect.Height;
@@ -3876,10 +4568,20 @@ namespace LDD
                 }
             }
             if (oldKind == Kind.Idle || oldKind != k) PrepareExtras(k);
+            // ui209：广播/事件触发切主卡时也同步两张独立卡的归属（显示顺序固定，不受主副影响）。
+            _dualSecondary = DualPartnerFor(k, _extras);
+            if (!DualActive(k))
+            {
+                _dualAnimActive = false;
+                _dualIdleOverlay = false;
+                _dualSDelayMs = 0;
+                _dualPDelayMs = 0;
+                _dualRetargetBoostMs = 0;
+            }
             // 旧帧只保留壳/圆角/旧卡轮廓，不把旧标题、旧大数字带进过渡层。
             // 高斯、Mica、XG Flow 的卡面都不是 100% 不透明，旧正文压在新卡下面
             // 会直接透出来；这正是“切卡/展开时两套字叠在一起”的来源。
-            if (oldFullSnap != null)
+            if (oldFullSnap != null && !(oldKind == Kind.Idle && DualActive(k)))
             {
                 try { oldFullSnap.Dispose(); } catch { }
                 oldFullSnap = null;
@@ -3887,7 +4589,7 @@ namespace LDD
             }
             int h = HeightFor(k);
             var r = CalcRect(h, false);
-            bool pulse = oldKind != k || oldH != r.Height;
+            bool pulse = oldKind != k || oldH != r.Height || (_dualAnimActive && !_dualTargetOpen);
             if (pulse && oldKind == Kind.Idle) r = EnsureExpandedRect(fromRect, r);
             // 卡与卡之间的缝隙不再铺任何连桥。用户看到的那条横线就是
             // DrawExtraGaps 在 8px 透明缝里补出来的阴影条；它既不属于
@@ -3918,8 +4620,34 @@ namespace LDD
             }
             _pressScale = 1.0; _pressTarget = 1.0;
             _ms = 1.0;
+            _msVel = 0;
             _msTarget = 1.0;
-            if (pulse)
+            if (pulse && DualActive(k) && (_dualAnimActive || oldKind == Kind.Idle || !wasDualBefore))
+            {
+                // ui212：音乐+传送门双卡的展开/反向接续交给连续弹簧几何。
+                if (switchBmp != null) { try { switchBmp.Dispose(); } catch { } switchBmp = null; }
+                if (switchShellSnap != null) { try { switchShellSnap.Dispose(); } catch { } switchShellSnap = null; }
+                oldFg?.Dispose();
+                if (_switchBmp != null) DisposeSwap(ref _switchBmp);
+                DisposeCardSwitchSnapshots();
+                if (_dualAnimActive)
+                {
+                    // 关闭途中反向点开：保留当前几何/速度，只把弹簧目标翻回双卡落位。
+                    if (oldFullSnap != null) { try { oldFullSnap.Dispose(); } catch { } oldFullSnap = null; }
+                    RetargetDual(true);
+                }
+                else if (oldKind == Kind.Idle)
+                {
+                    StartDualOpen(fromRect, false, oldFullSnap);
+                    oldFullSnap = null;
+                }
+                else
+                {
+                    if (oldFullSnap != null) { try { oldFullSnap.Dispose(); } catch { } oldFullSnap = null; }
+                    StartDualOpen(fromRect, true, null);
+                }
+            }
+            else if (pulse)
             {
                 // 三种形态都走同一套整岛缩放：隐藏模式下从屏幕外缩回，
                 // 刘海模式从刘海顶部向下展开，不再出现“只有文字变化”的空动画。
@@ -3945,7 +4673,8 @@ namespace LDD
                 int dur;
                 if (oldKind == Kind.Idle)
                 {
-                    dur = Math.Max(240, CFG.C.AnimMs);
+                    // ui209：双独立卡要同时下滑展开两张卡，给足 420ms 的观察窗口，不再沿用单卡 240ms 一闪而过。
+                    dur = DualActive(k) ? Math.Max(420, CFG.C.AnimMs + 185) : Math.Max(240, CFG.C.AnimMs);
                 }
                 else if (interrupting && oldKind == k)
                 {
@@ -4032,6 +4761,19 @@ namespace LDD
             EnsureTopmost(false);
         }
 
+        // ui205：与用户点按当前展开卡收起的同一条入口（点击收起 + 记住只留紧凑胶囊），
+        // 供 ClickIsland 默认分支与 IPC 回归口共用。
+        internal void DebugClick(int logicalX, int logicalY)
+        {
+            ClickIsland(new Point(logicalX, logicalY));
+        }
+
+        internal void UserCollapse()
+        {
+            RememberManualCompact(_kind);
+            Collapse();
+        }
+
         internal void Collapse()
         {
             if (_collapsePending || _closePulse) return;      // 已经在关闭途中：再点由 ClickIsland 的取消分支走 Show 重开，不在这里重启收缩
@@ -4050,6 +4792,15 @@ namespace LDD
             // 起步阶段不走 0.90 回弹（否则会看到一下莫名的“凹”）。
             if (_growing && !_closePulse && _kind != Kind.Idle)
             {
+                if (_dualAnimActive)
+                {
+                    // ui212：展开途中收回——保留当前双卡几何和速度，只把弹簧目标切到胶囊。
+                    RetargetDual(false);
+                    _t = 0; _expanding = false;
+                    Kick();
+                    StopHold();
+                    return;
+                }
                 int idlePh = UiLen(idleH);
                 int fullSpan = Math.Max(1, CalcRect(HeightFor(_kind), false).Height - idlePh);
                 double frac = Math.Clamp((oldH - idlePh) / (double)fullSpan, 0.0, 1.0);
@@ -4064,11 +4815,20 @@ namespace LDD
                 StopHold();
                 return;
             }
+            if (IsDualNow)
+            {
+                // ui212：静止双卡收回走同一套连续弹簧几何（底卡先缩回，顶卡再收成胶囊）。
+                StartDualClose(fromRect);
+                _t = 0; _expanding = false;
+                Kick();
+                StopHold();
+                return;
+            }
             if (oldH != UiLen(idleH) || _morph)
             {
                 // 常驻态点击后的关闭，按打开动画的反向走：展开→略小于常驻→常驻。
                 // 三种形态统一走这一套，刘海/隐藏也不再各自复制一套两段式收缩。
-                StartCloseReverse(fromRect, idleRect, 180);
+                StartCloseReverse(fromRect, idleRect, IsDualNow ? 320 : 180);
                 _t = 0; _expanding = false;
                 Kick();
                 StopHold();
@@ -4076,7 +4836,9 @@ namespace LDD
             }
             _kind = Kind.Idle;
             _extras.Clear();
+            _dualSecondary = Kind.Idle;
             _ms = 1.0;
+            _msVel = 0;
             _msTarget = 1.0;
             _grow = 1.0;
             if (_layerMode) EndLayer(idleRect);
@@ -4110,7 +4872,7 @@ namespace LDD
             // CalcRect 现在已经乘过 _uiScale，直接拿它会让 DrawContent / 命中 /
             // 快照在高 DPI 下二次放大，正是“窗口和字体一起挤”的根因。
             int logicalW = ExpandedWidth();
-            if (h <= IdleBaseHeight() + 2) logicalW = IdleBaseWidth();
+            if (h <= IdleBaseHeight() + 2) logicalW = IdleLogicalWidth();
             return logicalW;
         }
 
@@ -4504,6 +5266,12 @@ namespace LDD
             if (_gestureMorph && _gestureBmp != null)
             {
                 RenderGestureMorphCore(drawAbs);
+                return;
+            }
+            // ui209：音乐 + 传送门双独立展开卡走专用合成路径（两张各自完整圆角壳、各自渲染与热区）。
+            if (DualActive(_kind))
+            {
+                RenderDualLayerCore(drawAbs);
                 return;
             }
             long t0 = Stopwatch.GetTimestamp();
@@ -5155,11 +5923,16 @@ namespace LDD
 
         private string IdleBaseKey(Rectangle r)
         {
+            // ui205：紧凑胶囊的静态内容（图标种类、百分比/电量文字）必须进缓存键，
+            // 否则 100% DPI 走缓存时解压 45%→46% 或换成音频图标，基图不会重建。
             var active = ActiveContentKinds();
+            var items = CompactItems();
             string labels = "";
-            for (int i = 0; i < active.Count; i++) labels += active[i].ToString() + ":" + BadgeLabel(active[i]) + "|";
+            for (int i = 0; i < items.Count; i++) labels += items[i].Kind + ":" + (items[i].Kind == Kind.Clock ? "clock" : items[i].Text) + "|";
+            string dyn = (_ai != null && _ai.Icon != null ? "aiI" : "") + (_extractIcon != null ? "exI" : "") +
+                         (_media != null && _media.Playing ? "play" : "paused") + (_device != null ? "d" + _device.Glyph + _device.Battery : "");
             return r.Width + "x" + r.Height + "|" + CFG.C.Mode + "|" + CFG.C.Theme + "|" +
-                   _hover + "|" + labels + "|" + _bgVer;
+                   _hover + "|" + labels + "|" + dyn + "|" + string.Join(",", active) + "|" + _bgVer;
         }
 
         private Rectangle LayerDirty(Rectangle previousAbs, Rectangle currentAbs)
@@ -5467,6 +6240,796 @@ namespace LDD
             }
         }
 
+        // ---------- ui209：音乐 + 传送门 · 双独立展开卡 ----------
+        private void RenderDualLayerCore(Rectangle drawAbs)
+        {
+            long t0 = Stopwatch.GetTimestamp();
+            long t1 = t0, t2 = t0;
+            try
+            {
+                _needFullFrame = false;
+                var g = BeginLayerDraw();
+                if (g == null) return;
+                // 两张卡 + 透明缝每帧整面重画：画布只有 622×585，避免增量提交留下旧壳残影。
+                g.Clear(Color.Transparent);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.CompositingQuality = CompositingQuality.HighQuality;
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                int dx = drawAbs.Left - _layerWinRect.Left;
+                int dy = drawAbs.Top - _layerWinRect.Top;
+                g.TranslateTransform(dx, dy);
+                RenderDual(g, drawAbs);
+                t1 = Stopwatch.GetTimestamp();
+                bool ok = _layerSurface != null
+                    ? _layerSurface.Commit(Handle, _layerWinRect.Left, _layerWinRect.Top, Rectangle.Empty)
+                    : Nat.PushLayeredBitmap(Handle, _layerBmp, _layerWinRect.Left, _layerWinRect.Top);
+                t2 = Stopwatch.GetTimestamp();
+                if (ok)
+                {
+                    _lastVisualRect = drawAbs;
+                    _shownMode = CFG.C.Mode;
+                    _modeKnown = true;
+                }
+            }
+            catch (Exception ex) { Log.E("双卡分层绘制失败：" + ex.Message); }
+            finally
+            {
+                if (t1 == t0) t1 = Stopwatch.GetTimestamp();
+                if (t2 == t0) t2 = Stopwatch.GetTimestamp();
+                RecordRender(t0, t1, t2);
+            }
+        }
+
+        private static void EnsureDualBmp(ref Bitmap bmp, int w, int h)
+        {
+            w = Math.Max(1, w); h = Math.Max(1, h);
+            if (bmp != null && bmp.Width == w && bmp.Height == h) return;
+            try { bmp?.Dispose(); } catch { }
+            bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+        }
+
+        private static Rectangle OffsetRectY(Rectangle r, int dy)
+        {
+            return r.IsEmpty ? r : new Rectangle(r.X, r.Y + dy, r.Width, r.Height);
+        }
+
+        /// <summary>
+        /// 把单张卡按完整卡面渲染进离屏位图（临时清掉副卡，绝不走 stacked 连续壳），
+        /// 同时记录它在整岛逻辑坐标里的热区（卡片顶部 topLog 偏移）。
+        /// 动画帧与静止帧共用同一张完整卡精灵，文字/图标不会被壳形变拉伸或裁成半截。
+        /// </summary>
+        private void RenderDualCardSprite(Bitmap bmp, Kind kind, int wLog, int hLog, int topLog)
+        {
+            if (bmp == null) return;
+            using (var gs = Graphics.FromImage(bmp))
+            {
+                gs.ResetTransform();
+                gs.CompositingMode = CompositingMode.SourceOver;
+                gs.SmoothingMode = SmoothingMode.AntiAlias;
+                gs.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                gs.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                gs.CompositingQuality = CompositingQuality.HighQuality;
+                gs.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                gs.Clear(Color.Transparent);
+                var oldKind = _kind;
+                var oldDual = _dualSecondary;
+                var savedExtras = new List<Kind>(_extras);
+                bool oldG = _growing, oldM = _morph, oldCP = _closePulse, oldOut = _morphOut;
+                var oldFg = _fgLayoutOverride;
+                int oldDW = _detachCardW, oldDH = _detachCardH;
+                try
+                {
+                    _kind = kind;
+                    _extras.Clear();
+                    _dualSecondary = Kind.Idle;
+                    _growing = false; _morph = false; _closePulse = false; _morphOut = false;
+                    _fgLayoutOverride = Rectangle.Empty;
+                    _detachCardW = wLog;
+                    _detachCardH = hLog;
+                    DrawContent(gs, new Rectangle(0, 0, bmp.Width, bmp.Height));
+                }
+                finally
+                {
+                    _kind = oldKind;
+                    _dualSecondary = oldDual;
+                    _extras.Clear();
+                    _extras.AddRange(savedExtras);
+                    _growing = oldG; _morph = oldM; _closePulse = oldCP; _morphOut = oldOut;
+                    _fgLayoutOverride = oldFg;
+                    _detachCardW = oldDW;
+                    _detachCardH = oldDH;
+                }
+            }
+            if (kind == Kind.Media)
+            {
+                _dualMediaPrevRect = OffsetRectY(_mediaPrevRect, topLog);
+                _dualMediaPlayRect = OffsetRectY(_mediaPlayRect, topLog);
+                _dualMediaNextRect = OffsetRectY(_mediaNextRect, topLog);
+                _dualMediaBarRect = OffsetRectY(_mediaBarRect, topLog);
+            }
+            else if (kind == Kind.Portal)
+            {
+                _dualPortalClearRect = OffsetRectY(_portalClearRect, topLog);
+                _dualPortalMoreRect = OffsetRectY(_portalMoreRect, topLog);
+                _dualPortalRows.Clear();
+                for (int i = 0; i < _portalRows.Count; i++) _dualPortalRows.Add(OffsetRectY(_portalRows[i], topLog));
+                _dualPortalDelRects.Clear();
+                for (int i = 0; i < _portalDelRects.Count; i++) _dualPortalDelRects.Add(OffsetRectY(_portalDelRects[i], topLog));
+            }
+        }
+
+        private static double DualSpring(double t) => DualSpringTuned(t, 0.80, 8.5);
+
+        /// <summary>标准欠阻尼二阶阶跃响应：不同 ζ / ωn 组合出快慢、回弹幅度不同的弹簧手感。</summary>
+        private static double DualSpringTuned(double t, double zeta, double wn)
+        {
+            if (t <= 0) return 0;
+            if (t >= 1) return 1;
+            double wd = wn * Math.Sqrt(1.0 - zeta * zeta);
+            double sigma = zeta * wn;
+            return 1.0 - Math.Exp(-sigma * t) * (Math.Cos(wd * t) + (sigma / wd) * Math.Sin(wd * t));
+        }
+
+        private static Rectangle DualFitRect(double cx, double top, double w, double h)
+        {
+            return new Rectangle(
+                (int)Math.Round(cx - w / 2.0),
+                (int)Math.Round(top),
+                Math.Max(1, (int)Math.Round(w)),
+                Math.Max(1, (int)Math.Round(h)));
+        }
+
+        private static void DrawDualSpriteInRect(Graphics g, Bitmap bmp, Rectangle r, float alpha)
+        {
+            if (bmp == null || alpha <= 0.004f || r.Width < 1 || r.Height < 1) return;
+            if (alpha >= 0.996f && r.Width == bmp.Width && r.Height == bmp.Height)
+                g.DrawImageUnscaled(bmp, r.X, r.Y);
+            else
+                DrawImageAlpha(g, bmp, r, alpha);
+        }
+
+        /// <summary>
+        /// ui210 双卡展开（从常驻胶囊）：分两拍错峰。
+        /// 第一拍顶卡（音乐）先拉宽再落高、带轻过冲回弹；第二拍底卡（传送门）从顶卡背后滞后钻出，
+        /// 边下滑边撑开自己的高度和缝隙，弹簧回弹比顶卡更明显。
+        /// </summary>
+        private void DrawDualOpenMorph(Graphics g, Rectangle drawAbs, Rectangle pillAbs, Rectangle mediaRect, Rectangle portalRect, double t)
+        {
+            if (_dualBmpPrimary == null || _dualBmpSecondary == null) return;
+            int px = pillAbs.Left - drawAbs.Left, py = pillAbs.Top - drawAbs.Top;
+            int pw = pillAbs.Width, ph = pillAbs.Height;
+            if (pw < 2 || ph < 2) return;
+            int gp = Math.Max(1, portalRect.Y - (mediaRect.Y + mediaRect.Height));
+
+            // 第一拍：顶卡 0~0.60 完成弹性展开（宽度略领先高度）。
+            double uTop = Math.Clamp(t / 0.60, 0.0, 1.0);
+            double sw = DualSpringTuned(uTop, 0.68, 8.2);
+            double sh = DualSpringTuned(uTop, 0.75, 7.8);
+            double pillCx = px + pw / 2.0;
+            double finCx = mediaRect.X + mediaRect.Width / 2.0;
+            double topCx = pillCx + (finCx - pillCx) * sw;
+            double topW = pw + (mediaRect.Width - pw) * sw;
+            double topH = ph + (mediaRect.Height - ph) * sh;
+            double topY = py + (mediaRect.Y - py) * Math.Clamp(sh, 0.0, 1.02);
+            var mrect = DualFitRect(topCx, topY, topW, topH);
+
+            // 第二拍：底卡 0.22 后启动，从顶卡背后滑出（弹簧 ζ=0.62，约 8% 过冲后回稳）。
+            double uP = Math.Clamp((t - 0.22) / 0.78, 0.0, 1.0);
+            double sp = DualSpringTuned(uP, 0.62, 8.8);
+            double swp = DualSpringTuned(uP, 0.68, 9.2);
+            float portalA = (float)SmoothStep(0.0, 0.10, uP);
+            double gapNow = gp * SmoothStep(0.05, 0.70, t);
+            double portalW = pw + (portalRect.Width - pw) * swp;
+            double portalH = portalRect.Height * Math.Max(0.0, Math.Min(1.10, sp));
+            double portalTop = topY + topH + gapNow + (1.0 - sp) * (-portalRect.Height * 0.45);
+            double portalCx = pillCx + ((portalRect.X + portalRect.Width / 2.0) - pillCx) * swp;
+            var prect = DualFitRect(portalCx, portalTop, portalW, portalH);
+
+            // 底卡先画在顶卡下面，自然形成“从顶卡背后钻出来”的遮挡关系。
+            if (uP > 0 && portalA > 0.01f) DrawDualSpriteInRect(g, _dualBmpSecondary, prect, portalA);
+            DrawDualSpriteInRect(g, _dualBmpPrimary, mrect, 1f);
+
+            // 旧胶囊只在最开头约 50ms 做一次短促交叉淡出，之后完全交给实心卡片。
+            float pillA = (float)(1.0 - SmoothStep(0.0, 0.12, t));
+            if (pillA > 0.01f)
+            {
+                var pr = new Rectangle(px, py, pw, ph);
+                if (_morphOldFull != null)
+                    DrawImageAlpha(g, _morphOldFull, pr, pillA);
+                else
+                    DrawCardSurface(g, pr, Kind.Idle, true, pillA);
+            }
+        }
+
+        /// <summary>
+        /// ui210 单卡展开期间第二张卡到达：顶卡轻微下压蓄力回弹，底卡收窄从背后下滑钻出，
+        /// 缝隙逐渐撑开——避免上一版“只是机械向下平移”的单调感。
+        /// </summary>
+        private void DrawDualSecondSlideOpen(Graphics g, Rectangle mediaRect, Rectangle portalRect, double t)
+        {
+            if (_dualBmpPrimary == null || _dualBmpSecondary == null) return;
+            int gp = Math.Max(1, portalRect.Y - (mediaRect.Y + mediaRect.Height));
+            double u = Math.Clamp(t / 0.88, 0.0, 1.0);
+            double sp = DualSpringTuned(u, 0.64, 8.8);
+            double sw = DualSpringTuned(u, 0.70, 9.0);
+            double dipBell = Math.Sin(Math.PI * Math.Clamp(t / 0.78, 0.0, 1.0));
+            int mw = (int)Math.Round(mediaRect.Width * (1.0 - 0.010 * dipBell));
+            int mh = (int)Math.Round(mediaRect.Height * (1.0 - 0.050 * dipBell));
+            var mNow = new Rectangle(mediaRect.X + (mediaRect.Width - mw) / 2, mediaRect.Y, mw, mh);
+
+            double gapNow = gp * SmoothStep(0.04, 0.72, t);
+            double pW = portalRect.Width * (0.94 + 0.06 * sw);
+            double pH = portalRect.Height * Math.Max(0.0, Math.Min(1.10, sp));
+            double pTop = mNow.Bottom + gapNow + (1.0 - sp) * (-portalRect.Height * 0.55);
+            var prect = DualFitRect(portalRect.X + portalRect.Width / 2.0, pTop, pW, pH);
+            float pAlpha = (float)SmoothStep(0.0, 0.10, u);
+            if (pH > 1) DrawDualSpriteInRect(g, _dualBmpSecondary, prect, pAlpha);
+            DrawDualSpriteInRect(g, _dualBmpPrimary, mNow, 1f);
+        }
+
+        /// <summary>
+        /// ui210 双卡收回（反向错峰）：底卡先向上缩回顶卡背后、缝隙先合拢；
+        /// 顶卡随后像吸入胶囊一样平滑收窄收高，末段把真实胶囊淡入盖回，落点与常驻帧完全一致。
+        /// </summary>
+        private void DrawDualCloseMorph(Graphics g, Rectangle drawAbs, Rectangle pillAbs, Rectangle mediaRect, Rectangle portalRect, double t)
+        {
+            if (_dualBmpPrimary == null || _dualBmpSecondary == null) return;
+            int px = pillAbs.Left - drawAbs.Left, py = pillAbs.Top - drawAbs.Top;
+            int pw = pillAbs.Width, ph = pillAbs.Height;
+            if (pw < 2 || ph < 2) return;
+            int gp = Math.Max(1, portalRect.Y - (mediaRect.Y + mediaRect.Height));
+
+            // 底卡：0~0.56 先行缩回（被顶卡吞没），缝隙同步合拢。
+            double cp = SmoothStep(0.0, 0.56, t);
+            double gapNow = gp * (1.0 - SmoothStep(0.0, 0.30, t));
+
+            // 顶卡：0.16 之后才启动，带一点“先微微鼓一下再吸入”的蓄力。
+            double swell = Math.Sin(Math.PI * Math.Clamp(t / 0.22, 0.0, 1.0)) * 0.018;
+            double k = Math.Clamp((t - 0.16) / 0.84, 0.0, 1.0);
+            double eW = (1.0 - SmoothStep(0.0, 1.0, k)) * (1.0 + swell);
+            double eH = (1.0 - SmoothStep(0.06, 1.0, k)) * (1.0 + swell);
+            double pillCx = px + pw / 2.0;
+            double finCx = mediaRect.X + mediaRect.Width / 2.0;
+            double topCx = pillCx + (finCx - pillCx) * eW;
+            double topW = pw + (mediaRect.Width - pw) * eW;
+            double topH = ph + (mediaRect.Height - ph) * eH;
+            double topY = py + (mediaRect.Y - py) * eH;
+            var mrect = DualFitRect(topCx, topY, topW, topH);
+
+            if (cp < 0.995)
+            {
+                double pH = portalRect.Height * (1.0 - cp);
+                double pCx = topCx + ((portalRect.X + portalRect.Width / 2.0) - topCx) * cp;
+                double pW = portalRect.Width + (topW - portalRect.Width) * cp;
+                double pTop = topY + topH + gapNow;
+                var prect = DualFitRect(pCx, pTop, pW, Math.Max(1, pH));
+                DrawDualSpriteInRect(g, _dualBmpSecondary, prect, 1f);
+            }
+            DrawDualSpriteInRect(g, _dualBmpPrimary, mrect, 1f);
+
+            float pa = (float)SmoothStep(0.80, 1.0, t);
+            if (pa > 0.01f)
+            {
+                var pr = new Rectangle(px, py, pw, ph);
+                if (_morphOldFull != null)
+                    DrawImageAlpha(g, _morphOldFull, pr, pa);
+                else
+                    DrawCardSurface(g, pr, Kind.Idle, true, pa);
+            }
+        }
+
+        private static void DrawDualSpriteAt(Graphics g, Bitmap bmp, double cx, double cy, double sx, double sy, float alpha)
+        {
+            if (bmp == null || alpha <= 0.005f) return;
+            int w = Math.Max(1, (int)Math.Round(bmp.Width * sx));
+            int h = Math.Max(1, (int)Math.Round(bmp.Height * sy));
+            var dest = new Rectangle((int)Math.Round(cx - w / 2.0), (int)Math.Round(cy - h / 2.0), w, h);
+            if (alpha >= 0.996f && w == bmp.Width && h == bmp.Height)
+                g.DrawImageUnscaled(bmp, dest.X, dest.Y);
+            else
+                DrawImageAlpha(g, bmp, dest, alpha);
+        }
+
+        private static void DrawOpeningCard(Graphics g, Bitmap bmp, Rectangle finalRect, double pillCx, double pillCy,
+            double e, double sc, float alpha)
+        {
+            if (bmp == null) return;
+            double finCx = finalRect.X + finalRect.Width / 2.0;
+            double finCy = finalRect.Y + finalRect.Height / 2.0;
+            double cx = finCx + (pillCx - finCx) * (1.0 - e) * 0.35;
+            double cy = finCy + (pillCy - finCy) * (1.0 - e);
+            DrawDualSpriteAt(g, bmp, cx, cy, sc, sc, alpha);
+        }
+
+        private static void DrawClosingCard(Graphics g, Bitmap bmp, Rectangle fromRect, double pillCx, double pillCy,
+            double es, double sc, float alpha)
+        {
+            if (bmp == null) return;
+            double fx = fromRect.X + fromRect.Width / 2.0;
+            double fy = fromRect.Y + fromRect.Height / 2.0;
+            double cx = fx + (pillCx - fx) * es;
+            double cy = fy + (pillCy - fy) * es;
+            DrawDualSpriteAt(g, bmp, cx, cy, sc, sc, alpha);
+        }
+
+        // ---------- ui212：双卡连续弹簧几何（可打断、原路接续） ----------
+        private Rectangle DualAbsCardRect(int cxIdx)
+        {
+            return DualFitRect(_dualGeo[cxIdx], _dualGeo[cxIdx + 1], _dualGeo[cxIdx + 2], _dualGeo[cxIdx + 3]);
+        }
+
+        private Rectangle DualVisualUnion()
+        {
+            var pr = DualAbsCardRect(DualPCx);
+            var sr = DualAbsCardRect(DualSCx);
+            var u = Rectangle.Union(pr, sr);
+            return Rectangle.Inflate(u, 2, 2);
+        }
+
+        private Rectangle DualFullUnion()
+        {
+            FillDualTargets(true);
+            var full = CalcRect(BaseHeight(Kind.Media) + DualGap + BaseHeight(Kind.Portal), false);
+            return full;
+        }
+
+        private void FillDualTargets(bool open)
+        {
+            int wLog = ExpandedWidth();
+            int hML = BaseHeight(Kind.Media), hPL = BaseHeight(Kind.Portal);
+            int wP = UiLen(wLog), hm = UiLen(hML), hp = UiLen(hPL), gap = UiLen(DualGap);
+            var full = CalcRect(hML + DualGap + hPL, false);
+            var media = new Rectangle(full.Left, full.Top, wP, hm);
+            var portal = new Rectangle(full.Left, full.Top + hm + gap, wP, hp);
+            var idle = CalcRect(HeightFor(Kind.Idle), false);
+            _dualIdleRect = idle;
+            if (open)
+            {
+                _dualTgt[DualPCx] = media.Left + media.Width / 2.0;
+                _dualTgt[DualPTop] = media.Top;
+                _dualTgt[DualPW] = media.Width;
+                _dualTgt[DualPH] = media.Height;
+                _dualTgt[DualSCx] = portal.Left + portal.Width / 2.0;
+                _dualTgt[DualSTop] = portal.Top;
+                _dualTgt[DualSW] = portal.Width;
+                _dualTgt[DualSH] = portal.Height;
+            }
+            else
+            {
+                _dualTgt[DualPCx] = idle.Left + idle.Width / 2.0;
+                _dualTgt[DualPTop] = idle.Top;
+                _dualTgt[DualPW] = idle.Width;
+                _dualTgt[DualPH] = idle.Height;
+                _dualTgt[DualSCx] = idle.Left + idle.Width / 2.0;
+                _dualTgt[DualSTop] = idle.Top;
+                _dualTgt[DualSW] = idle.Width;
+                _dualTgt[DualSH] = idle.Height;
+            }
+        }
+
+        /// <summary>标准阻尼弹簧解析步进（位置/速度严格连续），dt 限制在 40ms 内。</summary>
+        private static void DualSpringStep(ref double x, ref double v, double target, double zeta, double omega, double dt)
+        {
+            if (dt <= 0) return;
+            if (zeta < 0.15) zeta = 0.15;
+            if (zeta >= 0.999)
+            {
+                double e = Math.Exp(-omega * dt);
+                double d0 = x - target;
+                double dv = v + omega * d0;
+                x = target + (d0 + dv * dt) * e;
+                v = (v - omega * dv * dt) * e;
+                return;
+            }
+            double sigma = zeta * omega;
+            double wd = omega * Math.Sqrt(1.0 - zeta * zeta);
+            double exp = Math.Exp(-sigma * dt);
+            double d = x - target;
+            double s = (v + sigma * d) / wd;
+            double cos = Math.Cos(wd * dt), sin = Math.Sin(wd * dt);
+            double nd = exp * (d * cos + s * sin);
+            double nv = exp * ((-sigma * d + wd * s) * cos + (-sigma * s - wd * d) * sin);
+            x = target + nd;
+            v = nv;
+        }
+
+        private static void DisposeSwap(ref Bitmap bmp)
+        {
+            if (bmp != null) { try { bmp.Dispose(); } catch { } bmp = null; }
+        }
+
+        private void SetDualIdleSnapshot(Bitmap idleFull)
+        {
+            if (_morphOldFull != null) { try { _morphOldFull.Dispose(); } catch { } _morphOldFull = null; }
+            _morphOldFull = idleFull;
+        }
+
+        private void PrepDualAnimFlags()
+        {
+            _pressActive = false;
+            _collapsePending = false;
+            _collapsePhase = 0;
+            _closeAfterOpen = false;
+            _morph = true;
+            _morphOut = false;
+            _motion = true;
+            _growing = true;
+            _stackLive = false;
+            _stackOut = false;
+            _stackFocus = -1;
+            _radiusFrom = _radiusTo = RadiusForMode(CFG.C.Mode);
+            if (_closeBmp != null) DisposeSwap(ref _closeBmp);
+            DisposeCloseTargetSnapshot();
+            DisposeSwap(ref _openOldFg);
+            DisposeSwap(ref _openNewFg);
+            DisposeSwap(ref _openFull);
+            DisposeSwap(ref _switchBmp);
+            DisposeCardSwitchSnapshots();
+            DisposeRemovedCardSnapshot();
+        }
+
+        private void StartDualOpen(Rectangle from, bool secondCard, Bitmap idleFull)
+        {
+            PrepDualAnimFlags();
+            _dualAnimActive = true;
+            _dualTargetOpen = true;
+            _dualIdleOverlay = !secondCard;
+            _dualAnimSpritesValid = false;
+            _dualAnimMs = 0;
+            _dualSDelayMs = secondCard ? 0 : 48;
+            _dualPDelayMs = 0;
+            _dualRetargetBoostMs = 0;
+            _dualGeo[DualPCx] = from.Left + from.Width / 2.0;
+            _dualGeo[DualPTop] = from.Top;
+            _dualGeo[DualPW] = from.Width;
+            _dualGeo[DualPH] = from.Height;
+            if (secondCard)
+            {
+                // 底卡先完整藏在顶卡背后（同一矩形内），再靠弹簧从顶卡下缘钻出。
+                _dualGeo[DualSCx] = _dualGeo[DualPCx];
+                _dualGeo[DualSTop] = from.Top + from.Height * 0.45;
+                _dualGeo[DualSW] = from.Width * 0.94;
+                _dualGeo[DualSH] = Math.Max(2, from.Height * 0.50);
+            }
+            else
+            {
+                _dualGeo[DualSCx] = _dualGeo[DualPCx];
+                _dualGeo[DualSTop] = from.Top;
+                _dualGeo[DualSW] = from.Width;
+                _dualGeo[DualSH] = from.Height;
+            }
+            Array.Clear(_dualVel, 0, _dualVel.Length);
+            if (secondCard) _dualVel[DualPH] = -90; // 顶卡被新卡顶到，先轻压再回弹
+            SetDualIdleSnapshot(idleFull);
+            FillDualTargets(true);
+            _pressDrawRect = from;
+            _pulseFromRect = from;
+            _pulsePeakRect = DualFullUnion();
+            _pulseEndRect = _pulsePeakRect;
+            _growDur = Math.Max(520, CFG.C.AnimMs + 285);
+            _grow = 0;
+            _closePulse = false;
+            EnsureLayer(AnimCanvas());
+            EnsureTopmost(true);
+            RenderLayer(from);
+            Kick();
+        }
+
+        private void StartDualClose(Rectangle from)
+        {
+            PrepDualAnimFlags();
+            DisposeSwap(ref _morphOldFull);
+            _dualAnimActive = true;
+            _dualTargetOpen = false;
+            _dualIdleOverlay = true;
+            _dualAnimSpritesValid = false;
+            _dualAnimMs = 0;
+            _dualSDelayMs = 0;
+            _dualPDelayMs = 46;
+            _dualRetargetBoostMs = 0;
+            FillDualTargets(true);
+            // 从静止双卡落位态开始：几何精确等于两张整卡。
+            Array.Copy(_dualTgt, _dualGeo, 8);
+            Array.Clear(_dualVel, 0, _dualVel.Length);
+            var idleRect = CalcRect(HeightFor(Kind.Idle), false);
+            _dualIdleRect = idleRect;
+            _pressDrawRect = from;
+            _pulseFromRect = from;
+            _pulsePeakRect = idleRect;
+            _pulseEndRect = idleRect;
+            _growDur = Math.Max(420, CFG.C.AnimMs + 185);
+            _grow = 0;
+            _closePulse = true;
+            EnsureLayer(AnimCanvas());
+            EnsureTopmost(true);
+            RenderLayer(from);
+            Kick();
+        }
+
+        /// <summary>只翻弹簧目标，保留当前几何与速度（打断/反向时的连续接续点）。</summary>
+        private void RetargetDual(bool open)
+        {
+            bool reversing = _dualTargetOpen != open;
+            _dualTargetOpen = open;
+            _dualAnimMs = 0;
+            _dualSDelayMs = 0;
+            _dualPDelayMs = 0;
+            // ui218：打断时不再把速度硬砍到 35%（速度突变会带来一帧顿挫）。
+            // 完整保留当前速度，靠随后 ~120ms 的刚度提升自然减速并折返：
+            // 位置与速度都连续，同时转向仍然干脆。
+            _dualRetargetBoostMs = reversing ? 120 : 0;
+            _closePulse = !open;
+            _morph = true;
+            _morphOut = false;
+            _motion = true;
+            _growing = true;
+            _pressActive = false;
+            _collapsePending = false;
+            _collapsePhase = 0;
+            _closeAfterOpen = false;
+            _dualIdleOverlay = true;
+            var idleRect = CalcRect(HeightFor(Kind.Idle), false);
+            _dualIdleRect = idleRect;
+            _pressDrawRect = DualVisualUnion();
+            _pulseFromRect = _pressDrawRect;
+            _pulseEndRect = open ? DualFullUnion() : idleRect;
+            _pulsePeakRect = _pulseEndRect;
+            _growDur = open ? Math.Max(520, CFG.C.AnimMs + 285) : Math.Max(420, CFG.C.AnimMs + 185);
+            EnsureLayer(AnimCanvas());
+            Kick();
+        }
+
+        private bool DualNearTarget(double posTol, double velTol)
+        {
+            for (int i = 0; i < 8; i++)
+                if (Math.Abs(_dualGeo[i] - _dualTgt[i]) > posTol || Math.Abs(_dualVel[i]) > velTol) return false;
+            return true;
+        }
+
+        private void StepDualAnim(double dtMs)
+        {
+            double dt = Math.Max(0.001, Math.Min(0.04, dtMs / 1000.0));
+            _dualAnimMs += dtMs;
+            bool open = _dualTargetOpen;
+            FillDualTargets(open);
+            double b = Math.Max(0, Math.Min(200, CFG.C.Bounce)) / 200.0;
+            // ui218：反向打断后的短时刚度加成。加速度可以突变，位置/速度保持连续，
+            // 所以看不出跳帧，但折返比纯阻尼弹簧更及时。
+            double boost = 1.0;
+            if (_dualRetargetBoostMs > 0)
+            {
+                double bk = Math.Clamp(_dualRetargetBoostMs / 120.0, 0.0, 1.0);
+                boost = 1.0 + 0.30 * bk;
+                _dualRetargetBoostMs = Math.Max(0, _dualRetargetBoostMs - (int)Math.Round(dtMs));
+            }
+            double zP, zS, wCxP, wTopP, wWP, wHP, wCxS, wTopS, wWS, wHS;
+            if (open)
+            {
+                // 顶卡先柔顺铺开（欠阻尼轻回弹），底卡略软、55ms 后从背后钻出。
+                zP = 0.88 - 0.09 * b;
+                zS = 0.92 - 0.09 * b;
+                wCxP = 15.8; wTopP = 15.8; wWP = 16.4; wHP = 14.6;
+                wCxS = 13.8; wTopS = 13.4; wWS = 14.0; wHS = 13.0;
+            }
+            else
+            {
+                // 底卡先快速缩回顶卡背后，顶卡随后收成胶囊；两者速度连续。
+                zP = 0.90 - 0.06 * b;
+                zS = 0.94 - 0.04 * b;
+                wCxP = 16.5; wTopP = 17.0; wWP = 15.5; wHP = 18.0;
+                wCxS = 19.0; wTopS = 18.0; wWS = 18.0; wHS = 17.0;
+            }
+            wCxP *= boost; wTopP *= boost; wWP *= boost; wHP *= boost;
+            wCxS *= boost; wTopS *= boost; wWS *= boost; wHS *= boost;
+
+            // ui218：与展开（顶卡先、底卡迟 48ms）互逆，收回时底卡先走、顶卡迟 46ms。
+            bool pWaiting = !open && _dualPDelayMs > 0;
+            if (pWaiting)
+            {
+                _dualPDelayMs = (int)Math.Max(0, _dualPDelayMs - dtMs);
+                _dualVel[DualPCx] = _dualVel[DualPTop] = _dualVel[DualPW] = _dualVel[DualPH] = 0;
+            }
+            else
+            {
+                DualSpringStep(ref _dualGeo[DualPCx], ref _dualVel[DualPCx], _dualTgt[DualPCx], zP, wCxP, dt);
+                DualSpringStep(ref _dualGeo[DualPTop], ref _dualVel[DualPTop], _dualTgt[DualPTop], zP, wTopP, dt);
+                DualSpringStep(ref _dualGeo[DualPW], ref _dualVel[DualPW], _dualTgt[DualPW], zP, wWP, dt);
+                DualSpringStep(ref _dualGeo[DualPH], ref _dualVel[DualPH], _dualTgt[DualPH], zP, wHP, dt);
+            }
+
+            bool sWaiting = open && _dualSDelayMs > 0;
+            if (sWaiting)
+            {
+                _dualSDelayMs = (int)Math.Max(0, _dualSDelayMs - dtMs);
+                _dualVel[DualSCx] = _dualVel[DualSTop] = _dualVel[DualSW] = _dualVel[DualSH] = 0;
+            }
+            else
+            {
+                DualSpringStep(ref _dualGeo[DualSCx], ref _dualVel[DualSCx], _dualTgt[DualSCx], zS, wCxS, dt);
+                DualSpringStep(ref _dualGeo[DualSTop], ref _dualVel[DualSTop], _dualTgt[DualSTop], zS, wTopS, dt);
+                DualSpringStep(ref _dualGeo[DualSW], ref _dualVel[DualSW], _dualTgt[DualSW], zS, wWS, dt);
+                DualSpringStep(ref _dualGeo[DualSH], ref _dualVel[DualSH], _dualTgt[DualSH], zS, wHS, dt);
+            }
+
+            // 进度只用于诊断/悬浮显隐；真实卡片几何完全由弹簧状态决定。
+            int wP = UiLen(ExpandedWidth());
+            int hm = UiLen(BaseHeight(Kind.Media));
+            double fullW = Math.Max(1, wP), fullH = Math.Max(1, hm);
+            double iw = Math.Max(1, _dualIdleRect.Width), ih = Math.Max(1, _dualIdleRect.Height);
+            double pwN = Math.Clamp((_dualGeo[DualPW] - iw) / Math.Max(1.0, fullW - iw), 0, 1.25);
+            double phN = Math.Clamp((_dualGeo[DualPH] - ih) / Math.Max(1.0, fullH - ih), 0, 1.25);
+            _grow = Math.Clamp(pwN * 0.55 + phN * 0.45, 0, 1);
+
+            var vr = DualVisualUnion();
+            _pressDrawRect = vr;
+            RenderLayer(vr);
+
+            bool near = DualNearTarget(0.9, 70.0);
+            if ((near && _dualAnimMs >= 70) || _dualAnimMs > 1800)
+                CompleteDualAnim(open);
+        }
+
+        private void CompleteDualAnim(bool open)
+        {
+            if (!open)
+            {
+                _dualAnimActive = false;
+                _dualIdleOverlay = false;
+                _growing = false;
+                _closePulse = false;
+                _morph = false;
+                _morphOut = false;
+                _motion = false;
+                _pressDrawRect = Rectangle.Empty;
+                _kind = Kind.Idle;
+                _extras.Clear();
+                _dualSecondary = Kind.Idle;
+                _pressActive = false;
+                _ms = 1.0;
+                _msVel = 0;
+                _msTarget = _hover && !_mouseDown ? 1.06 : 1.0;
+                _t = 0;
+                _expanding = false;
+                var idleRect = CalcRect(HeightFor(Kind.Idle), false);
+                _stableRect = idleRect;
+                _bgWantAt = Environment.TickCount64 + 900;
+                EndLayer(idleRect);
+                _stableRect = idleRect;
+                return;
+            }
+            // 展开完成：把几何精确吸附到落位目标，交回静止双卡绘制。
+            FillDualTargets(true);
+            Array.Copy(_dualTgt, _dualGeo, 8);
+            Array.Clear(_dualVel, 0, _dualVel.Length);
+            _dualAnimActive = false;
+            _dualIdleOverlay = false;
+            _growing = false;
+            _closePulse = false;
+            _morph = false;
+            _morphOut = false;
+            _motion = false;
+            _pressDrawRect = Rectangle.Empty;
+            _closeAfterOpen = false;
+            _grow = 1.0;
+            _bgWantAt = Environment.TickCount64 + 900;
+            var full = CalcRect(BaseHeight(Kind.Media) + DualGap + BaseHeight(Kind.Portal), false);
+            _stableRect = full;
+            EndLayer(full);
+            _stableRect = full;
+        }
+
+        /// <summary>每帧按当前弹簧几何绘制：底卡在下、顶卡在上；从常驻开始/结束时叠真实胶囊遮罩。</summary>
+        private void RenderDualPhysics(Graphics g, Rectangle drawAbs)
+        {
+            if (_dualBmpPrimary == null || _dualBmpSecondary == null) return;
+            var pr = DualAbsCardRect(DualPCx);
+            var sr = DualAbsCardRect(DualSCx);
+            pr.Offset(-drawAbs.Left, -drawAbs.Top);
+            sr.Offset(-drawAbs.Left, -drawAbs.Top);
+            DrawDualSpriteInRect(g, _dualBmpSecondary, sr, 1f);
+            DrawDualSpriteInRect(g, _dualBmpPrimary, pr, 1f);
+            if (_dualIdleOverlay)
+            {
+                int wP = UiLen(ExpandedWidth());
+                int hm = UiLen(BaseHeight(Kind.Media));
+                double iw = Math.Max(1, _dualIdleRect.Width), ih = Math.Max(1, _dualIdleRect.Height);
+                double pwN = Math.Clamp((_dualGeo[DualPW] - iw) / Math.Max(1.0, wP - iw), 0, 1);
+                double phN = Math.Clamp((_dualGeo[DualPH] - ih) / Math.Max(1.0, hm - ih), 0, 1);
+                double pGeo = pwN * 0.55 + phN * 0.45;
+                float pillA = (float)(1.0 - SmoothStep(0.0, 0.16, pGeo));
+                if (pillA > 0.01f)
+                {
+                    var pill = _dualIdleRect;
+                    pill.Offset(-drawAbs.Left, -drawAbs.Top);
+                    if (_morphOldFull != null)
+                        DrawImageAlpha(g, _morphOldFull, pill, pillA);
+                    else
+                        DrawCardSurface(g, pill, Kind.Idle, true, pillA);
+                }
+            }
+        }
+
+        private void RenderDual(Graphics g, Rectangle drawAbs)
+        {
+            if (!DualActive(_kind)) return;
+            int wLog = ExpandedWidth();
+            int hMediaLog = BaseHeight(Kind.Media);
+            int hPortalLog = BaseHeight(Kind.Portal);
+            int wP = UiLen(wLog), hpM = UiLen(hMediaLog), hpP = UiLen(hPortalLog), gp = UiLen(DualGap);
+            int totalLogH = hMediaLog + DualGap + hPortalLog;
+            var finalRect = CalcRect(totalLogH, false);
+            bool sliding = _slide < 1 || _hidden || _slideOut;
+            int localX = sliding ? 0 : finalRect.Left - drawAbs.Left;
+            int localY = sliding ? 0 : finalRect.Top - drawAbs.Top;
+
+            // 固定 Media 在上、Portal 在下（主副切换不搬位置）。
+            EnsureDualBmp(ref _dualBmpPrimary, wP, hpM);
+            EnsureDualBmp(ref _dualBmpSecondary, wP, hpP);
+            // 双卡弹簧动画期间缓存整卡精灵，不再每帧重画两张卡面（原先单帧 ~20ms，只有 30fps）；
+            // 动画结束/数据变化后的静止帧再恢复逐帧刷新。
+            if (!(_dualAnimActive && _dualAnimSpritesValid))
+            {
+                RenderDualCardSprite(_dualBmpPrimary, Kind.Media, wLog, hMediaLog, 0);
+                RenderDualCardSprite(_dualBmpSecondary, Kind.Portal, wLog, hPortalLog, hMediaLog + DualGap);
+                _dualAnimSpritesValid = true;
+            }
+
+            var mediaRect = new Rectangle(localX, localY, wP, hpM);
+            var portalRect = new Rectangle(localX, localY + hpM + gp, wP, hpP);
+            _lastDrawInfo = "Dual|Media+Portal|" + wLog + "x" + totalLogH + "|cards=" + hMediaLog + "," + hPortalLog
+                + "|primary=" + _kind + "|grow=" + _grow.ToString("0.00")
+                + "|static=" + (!_dualAnimActive) + "|phys=" + (_dualAnimActive ? (_dualTargetOpen ? "open" : "close") : "none");
+
+            if (_dualAnimActive)
+            {
+                RenderDualPhysics(g, drawAbs);
+                return;
+            }
+
+            bool opening = _morph && _growing && !_closePulse && !_morphOut && _pulseEndRect.Width > 0;
+            bool closing = _morph && _growing && (_closePulse || _morphOut) && _pulseEndRect.Width > 0;
+            if (opening)
+            {
+                bool fromIdle = _pulseFromRect.Height <= UiLen(IdleBaseHeight() + 6);
+                // 注意：首帧 drawAbs 就是 fromRect，不能用 _pulseFromRect == drawAbs 判断“原地切主副”，
+                // 必须和双卡目标尺寸比较；否则从胶囊展开的第一帧会直接画成落位态，再跳回小尺寸重演下滑。
+                bool sameRect = Math.Abs(_pulseFromRect.Height - UiLen(totalLogH)) <= UiLen(4)
+                    && Math.Abs(_pulseFromRect.Width - wP) <= UiLen(4);
+                if (sameRect)
+                {
+                    // 已经在双卡态里切主副：顺序/位置不变，直接按落位绘制，不重复做“从胶囊下滑”。
+                    g.DrawImageUnscaled(_dualBmpPrimary, mediaRect.X, mediaRect.Y);
+                    g.DrawImageUnscaled(_dualBmpSecondary, portalRect.X, portalRect.Y);
+                    return;
+                }
+                double t = Math.Clamp(_grow, 0.0, 1.0);
+                if (fromIdle)
+                {
+                    // ui209：两张独立卡从常驻胶囊位置整体弹性展开（零初速弹簧），顶卡+底卡一起向下长大、
+                    // 缝隙同步撑开；旧胶囊只在最初约 40ms 盖一层遮住早期压扁的精灵，随后完全露出实心卡片，
+                    // 不再出现“半透明大卡残影 + 旧胶囊压在中间”的糊状过渡。
+                    // ui210：顶卡先弹性展开，底卡滞后从背后下滑钻出并回弹，错峰双拍。
+                    DrawDualOpenMorph(g, drawAbs, _pulseFromRect, mediaRect, portalRect, t);
+                    return;
+                }
+                // 单卡展开期间第二张卡到达：顶卡下压蓄力回弹，底卡收窄从背后下滑钻出。
+                DrawDualSecondSlideOpen(g, mediaRect, portalRect, t);
+                return;
+            }
+            if (closing)
+            {
+                // ui210：反向错峰收回——底卡先缩回顶卡背后，顶卡再吸入成胶囊，末段淡入真实胶囊。
+                double t = Math.Clamp(_grow, 0.0, 1.0);
+                DrawDualCloseMorph(g, drawAbs, _pulseEndRect, mediaRect, portalRect, t);
+                return;
+            }
+            // 静止/滑动：两张 1:1 完整卡，中间是真实的透明缝隙。
+            g.DrawImageUnscaled(_dualBmpPrimary, mediaRect.X, mediaRect.Y);
+            g.DrawImageUnscaled(_dualBmpSecondary, portalRect.X, portalRect.Y);
+        }
+
         private void RenderMorph(Graphics g, Rectangle drawAbs, int lw, int lh)
         {
             // 多卡实时合成：每帧按当前 _grow 重画主卡 + 各副卡，
@@ -5757,6 +7320,12 @@ namespace LDD
             _pressActive = false;
             _motion = false;
             _closeAfterOpen = false;
+            _dualAnimActive = false;
+            _dualIdleOverlay = false;
+            _dualAnimSpritesValid = false;
+            _dualSDelayMs = 0;
+            _dualPDelayMs = 0;
+            _dualRetargetBoostMs = 0;
             // 动画结束进度统一归 1：残留的 0 会被 get-ui/半径插值读到，
             // 快速连点后日志里一直显示 grow=0.00 就是它。
             _grow = 1.0;
@@ -5920,7 +7489,7 @@ namespace LDD
             // 从常驻胶囊打开面板时，旧胶囊里的歌名/时间只有一行，留着它做
             // 旧帧淡出会和顶部新标题叠成两套字；胶囊壳本身又几乎不占空间，
             // 直接不保留旧帧，让新面板从第一帧就在壳里按自然尺寸被裁出。
-            if (!keepIdleOldFrame && oldFull != null && from.Height <= UiLen(IdleBaseHeight() + 6)
+            if (!keepIdleOldFrame && oldFull != null && !DualActive(_kind) && from.Height <= UiLen(IdleBaseHeight() + 6)
                 && from.Width <= UiLen(IdleBaseWidth() + 6))
             {
                 try { oldFull.Dispose(); } catch { }
@@ -6021,12 +7590,23 @@ namespace LDD
                     Kick();
                 }
             }
-            if (Math.Abs(_ms - _msTarget) < 0.0015) return false;
+            if (Math.Abs(_ms - _msTarget) < 0.0008 && Math.Abs(_msVel) < 0.03)
+            {
+                _ms = _msTarget;
+                _msVel = 0;
+                return false;
+            }
 
-            double step = dt / (_mouseDown ? 150.0 : 420.0);
-            if (_ms < _msTarget) _ms = Math.Min(_msTarget, _ms + step);
-            else _ms = Math.Max(_msTarget, _ms - step);
-            if (Math.Abs(_ms - _msTarget) < 0.0015) _ms = _msTarget;
+            // ui218：鼠标微缩放从线性进度改为临界阻尼弹簧，带真实速度、可中途折返。
+            // 悬停进入/离开与按下回弹共用同一条连续轨迹，不会再以固定斜率机械移动。
+            double omega = _mouseDown ? 24.0 : 15.0;
+            DualSpringStep(ref _ms, ref _msVel, _msTarget, 0.90, omega,
+                Math.Max(0.001, Math.Min(0.04, dt / 1000.0)));
+            if (Math.Abs(_msTarget - _ms) < 0.0008 && Math.Abs(_msVel) < 0.03)
+            {
+                _ms = _msTarget;
+                _msVel = 0;
+            }
 
             var baseR = CalcRect(HeightFor(Kind.Idle), false);
             var rr = ScaleRect(baseR, _ms);
@@ -6105,6 +7685,19 @@ namespace LDD
                 // ui180：AI 工作卡心跳超时检查放在统一时钟里——AI 转圈期间 _animRunning 常真，
                 // 那时 ClockTick 只走 AnimTick 不调 FxTick，放在 FxTick 里永远等不到超时。
                 CheckAiStale(now);
+                // Xbox FSE 状态切换：进入时停掉桌面守卫，退出时立刻把置顶/几何拉回来。
+                bool fse = XboxMode.IsActive;
+                if (fse != _fseActive)
+                {
+                    _fseActive = fse;
+                    if (!fse && IsHandleCreated && !_hidden)
+                    {
+                        _lastTopmostApply = 0;
+                        EnsureTopmost(true);
+                        RefreshBackdrop(true);
+                        if (_layerMode) RenderLayer(VisualRect());
+                    }
+                }
                 if (_animRunning) AnimTick(null, EventArgs.Empty);
                 else if (now - _lastFx >= _fxInterval)
                 {
@@ -6112,13 +7705,13 @@ namespace LDD
                     FxTick(null, EventArgs.Empty);
                 }
 
-                if (now - _lastGuard >= 100)
+                if (!_fseActive && now - _lastGuard >= 100)
                 {
                     _lastGuard = now;
                     GuardTick(null, EventArgs.Empty);
                 }
 
-                if (now - _lastTopmostCheck >= 3000)
+                if (!_fseActive && now - _lastTopmostCheck >= 3000)
                 {
                     _lastTopmostCheck = now;
                     if (!_menuOpen) EnsureTopmost(false);
@@ -6178,10 +7771,12 @@ namespace LDD
                     // 否则用户刚切去设置/其他窗口看设备，通知就瞬间消失。
                     bool devTaskCard = _kind == Kind.Device && _deviceAt > 0 &&
                         now - _deviceAt < _deviceHoldMs + 600;
+                    // ui215：运行中的计时器 / 正在响铃的闹钟是持续活动卡，切到别的窗口不收起。
+                    bool clockTaskCard = ClockShouldStayExpanded();
                     if (_fgWatch != IntPtr.Zero && fg != _fgWatch && fg != Handle
                         && _kind != Kind.Idle && !_hover && !_menuOpen
                         && !_portalDragging && !_pressActive && !_growing && !_morph
-                        && !aiTaskCard && !devTaskCard)
+                        && !aiTaskCard && !devTaskCard && !clockTaskCard)
                     {
                         Collapse();
                     }
@@ -6320,6 +7915,7 @@ namespace LDD
             bool valuesMoving = _volAnim.Step(dt, 55);
             valuesMoving |= _fpsAnim.Step(dt, 110);
             valuesMoving |= _aiProgAnim.Step(dt, 90);
+            valuesMoving |= _extractProgAnim.Step(dt, 120);
             valuesMoving |= _cpuAnim.Step(dt, 130);
             valuesMoving |= _gpuAnim.Step(dt, 130);
             valuesMoving |= _ramAnim.Step(dt, 130);
@@ -6402,6 +7998,14 @@ namespace LDD
 
             if (_growing)
             {
+                if (_dualAnimActive)
+                {
+                    // ui212：双卡弹簧动画自己推进几何/渲染/收尾，不按 _grow 线性进度缩放整岛。
+                    busy = true;
+                    StepDualAnim(dt);
+                }
+                else
+                {
                 _grow = Math.Min(1, _grow + dt / _growDur);
                 busy = true;
                 double t = _grow;
@@ -6429,8 +8033,10 @@ namespace LDD
                         _closePulse = false;
                         _kind = Kind.Idle;
                         _extras.Clear();
+                        _dualSecondary = Kind.Idle;
                         _pressActive = false;
                         _ms = 1.0;
+                        _msVel = 0;
                         _msTarget = _hover && !_mouseDown ? 1.06 : 1.0;
                         var idleRect = CalcRect(HeightFor(Kind.Idle), false);
                         EndLayer(idleRect);
@@ -6493,6 +8099,7 @@ namespace LDD
                         _collapsePhase = 0;
                         _kind = Kind.Idle;
                         _extras.Clear();
+                        _dualSecondary = Kind.Idle;
                         _pressActive = false;
                         _t = 0; _expanding = false;
                         var fromSmall = _pressDrawRect;
@@ -6513,6 +8120,7 @@ namespace LDD
                         // 岛彻底静止后再采。
                         _bgWantAt = Environment.TickCount64 + 900;
                     }
+                }
                 }
             }
             else if (_pressActive)
@@ -6614,7 +8222,7 @@ namespace LDD
             }
             // 动画中（_growing）也允许点清空：它就是“立刻收掉”，幂等且不会打断别的状态；
             // 之前把 _growing 挡在外面，展开那 140ms 里连点会觉得按钮完全没反应。
-            if (e.Button == MouseButtons.Left && _kind == Kind.Portal && !_pressActive)
+            if (e.Button == MouseButtons.Left && _kind == Kind.Portal && !_pressActive && !IsDualNow)
             {
                 // 右上「清空」：只清缓存，不动源文件。
                 if (_portalClearRect.Contains(lp))
@@ -6661,7 +8269,12 @@ namespace LDD
                 if (!_portalClearRect.IsEmpty && !_portalClearRect.Contains(lp) && HitPortalRow(lp) < 0)
                     Log.I("PortalClick miss lp=" + lp.X + "," + lp.Y + " clear=" + _portalClearRect);
             }
-            if (e.Button == MouseButtons.Left && _kind == Kind.Media && _media != null)
+            if (e.Button == MouseButtons.Left && IsDualNow && !_pressActive && !_growing && !_closePulse)
+            {
+                // ui209：两张独立卡各自的热区（音乐播放键/进度条、传送门清空/翻页/删除/按住拖出）。
+                if (HandleDualDown(lp)) { base.OnMouseDown(e); return; }
+            }
+            if (e.Button == MouseButtons.Left && _kind == Kind.Media && _media != null && !IsDualNow)
             {
                 if (_media.CanControl && _mediaPrevRect.Contains(lp))
                 {
@@ -6682,11 +8295,34 @@ namespace LDD
                     return;
                 }
                 var hit = Rectangle.Inflate(_mediaBarRect, 4, 10);
-                if (_media.DurationMs > 0 && _mediaBarRect.Width > 32 && hit.Contains(lp))
+                if (_media.CanSeek && _media.DurationMs > 0 && _mediaBarRect.Width > 32 && hit.Contains(lp))
                 {
                     _mediaScrubbing = true;
                     Capture = true;
                     MediaScrubAt(lp.X);
+                    return;
+                }
+            }
+            if (e.Button == MouseButtons.Left && _kind == Kind.Clock && !IsDualNow && !_growing && !_closePulse)
+            {
+                if (!_clockMainRect.IsEmpty && _clockMainRect.Contains(lp))
+                {
+                    _clockMainPressed = true;
+                    _clockSubPressed = false;
+                    Capture = true;
+                    Kick();
+                    InvalidateIsland();
+                    base.OnMouseDown(e);
+                    return;
+                }
+                if (!_clockSubRect.IsEmpty && _clockSubRect.Contains(lp))
+                {
+                    _clockSubPressed = true;
+                    _clockMainPressed = false;
+                    Capture = true;
+                    Kick();
+                    InvalidateIsland();
+                    base.OnMouseDown(e);
                     return;
                 }
             }
@@ -6731,6 +8367,20 @@ namespace LDD
                 _tapDownHandled = true;
                 _lastTapAt = Environment.TickCount64;
                 _msTarget = 1.0;
+                if (_dualAnimActive)
+                {
+                    if (_dualTargetOpen)
+                    {
+                        RetargetDual(false);
+                        _t = 0; _expanding = false;
+                        StopHold();
+                    }
+                    else
+                    {
+                        Show(_kind, 6000);
+                    }
+                    return;
+                }
                 if (_closePulse) Show(_kind, 6000);
                 else Collapse();
                 return;
@@ -6747,6 +8397,7 @@ namespace LDD
                     _lastTapAt = now2;
                     _msTarget = 1.0;
                     _ms = 1.0;
+                    _msVel = 0;
                     var from = CurrentVisualRect();
                     _motion = from.Width > 0;
                     _pressDrawRect = from;
@@ -6777,7 +8428,7 @@ namespace LDD
                 return;
             }
 
-            if (_kind == Kind.Portal && !_hidden && !_slideOut)
+            if ((_kind == Kind.Portal || IsDualNow) && !_hidden && !_slideOut && !(IsDualNow && _growing))
             {
                 if (_portalDragIndex >= 0 && e.Button == MouseButtons.Left && !_portalDragging)
                 {
@@ -6789,7 +8440,8 @@ namespace LDD
                         return;
                     }
                 }
-                int hov = HitPortalRow(EventLogical(e));
+                var lpP = EventLogical(e);
+                int hov = IsDualNow ? HitDualPortalRow(lpP) : HitPortalRow(lpP);
                 if (hov != _portalHover) { _portalHover = hov; InvalidateIsland(); }
             }
 
@@ -6821,17 +8473,21 @@ namespace LDD
             {
                 var lpH = EventLogical(e);
                 int hot = -1;
-                if (_kind == Kind.Media && _media != null)
+                if ((_kind == Kind.Media || IsDualNow) && _media != null)
                 {
-                    if (_mediaPrevRect.Contains(lpH)) hot = 1;
-                    else if (_mediaPlayRect.Contains(lpH)) hot = 2;
-                    else if (_mediaNextRect.Contains(lpH)) hot = 3;
-                    else if (Rectangle.Inflate(_mediaBarRect, 4, 10).Contains(lpH)) hot = 4;
+                    Rectangle pr = IsDualNow ? _dualMediaPrevRect : _mediaPrevRect;
+                    Rectangle py = IsDualNow ? _dualMediaPlayRect : _mediaPlayRect;
+                    Rectangle nx = IsDualNow ? _dualMediaNextRect : _mediaNextRect;
+                    Rectangle br = IsDualNow ? _dualMediaBarRect : _mediaBarRect;
+                    if (pr.Contains(lpH)) hot = 1;
+                    else if (py.Contains(lpH)) hot = 2;
+                    else if (nx.Contains(lpH)) hot = 3;
+                    else if (Rectangle.Inflate(br, 4, 10).Contains(lpH)) hot = 4;
                 }
                 if (hot != _mediaHot) { _mediaHot = hot; InvalidateIsland(); }
 
                 int extra = -1;
-                if (_kind != Kind.Idle && _extras.Count > 0)
+                if (_kind != Kind.Idle && _extras.Count > 0 && !IsDualNow)
                 {
                     for (int i = 0; i < _extras.Count; i++)
                     {
@@ -7004,7 +8660,7 @@ namespace LDD
                 return;
             }
             _hideDragReady = false;
-            if (_kind == Kind.Portal && (_portalDragIndex >= 0 || _portalDragging || _portalDragJustDone))
+            if ((_kind == Kind.Portal || IsDualNow) && (_portalDragIndex >= 0 || _portalDragging || _portalDragJustDone))
             {
                 // 拖出结束或普通点击结束：清掉按住状态，普通点击仍交给 ClickIsland。
                 _portalDragIndex = -1;
@@ -7029,6 +8685,16 @@ namespace LDD
                 }
                 _mediaScrubPos = -1;
                 InvalidateIsland();
+                return;
+            }
+            if (_clockMainPressed || _clockSubPressed)
+            {
+                bool isMain = _clockMainPressed;
+                _clockMainPressed = false;
+                _clockSubPressed = false;
+                Capture = false;
+                InvalidateIsland();
+                HandleClockButton(isMain);
                 return;
             }
             if (_mediaPrevPressed)
@@ -7103,6 +8769,7 @@ namespace LDD
                 // 快点击和长按都不会出现“先缩一下再弹开”的断裂。
                 var from = CurrentVisualRect();
                 _ms = 1.0;
+                _msVel = 0;
                 _msTarget = 1.0;
                 _motion = from.Width > 0;
                 _pressDrawRect = from;
@@ -7121,8 +8788,10 @@ namespace LDD
 
         private void MediaScrubAt(int x)
         {
-            if (_media == null || _media.DurationMs <= 0 || _mediaBarRect.Width <= 0) return;
-            double p = (x - _mediaBarRect.Left) / (double)_mediaBarRect.Width;
+            if (_media == null || _media.DurationMs <= 0 || !_media.CanSeek) return;
+            var bar = IsDualNow ? _dualMediaBarRect : _mediaBarRect;
+            if (bar.Width <= 0) return;
+            double p = (x - bar.Left) / (double)bar.Width;
             p = Math.Max(0, Math.Min(1, p));
             _mediaScrubPos = p;
             _media.PositionMs = (long)(p * _media.DurationMs);
@@ -7177,11 +8846,142 @@ namespace LDD
             base.OnDoubleClick(e);
         }
 
+        // ---------- ui209：双独立卡热区 ----------
+        private int HitDualPortalRow(Point lp)
+        {
+            for (int i = 0; i < _dualPortalRows.Count; i++)
+                if (_dualPortalRows[i].Contains(lp)) return i;
+            return -1;
+        }
+
+        private void HandlePortalGoneInDual()
+        {
+            if (_kind == Kind.Portal)
+            {
+                if (_media != null && !string.IsNullOrWhiteSpace(_media.Title)) Show(Kind.Media, 8000);
+                else Collapse();
+            }
+            else
+            {
+                RemoveExtra(Kind.Portal);
+            }
+        }
+
+        /// <summary>双卡态按下：分别命中音乐卡（播放/上下曲/进度条）与传送门卡（清空/翻页/删除/按住行）。</summary>
+        private bool HandleDualDown(Point lp)
+        {
+            if (!IsDualNow) return false;
+            if (_dualPortalClearRect.Contains(lp))
+            {
+                PortalHub.Clear();
+                StopHold();
+                Log.I("传送门已清空（双卡）");
+                HandlePortalGoneInDual();
+                _portalDragJustDone = true;
+                _mouseDown = false;
+                return true;
+            }
+            for (int i = 0; i < _dualPortalDelRects.Count && i < _portalView.Count; i++)
+            {
+                if (!_dualPortalDelRects[i].Contains(lp)) continue;
+                var victim = _portalView[i];
+                PortalHub.Remove(victim.Id);
+                Log.I("传送门删除：" + victim.Name);
+                _portalDragJustDone = true;
+                _mouseDown = false;
+                if (PortalHub.Count == 0) HandlePortalGoneInDual();
+                else InvalidateIsland();
+                return true;
+            }
+            if (!_dualPortalMoreRect.IsEmpty && _dualPortalMoreRect.Contains(lp))
+            {
+                int total = PortalHub.Count;
+                _portalScroll += 3;
+                if (_portalScroll >= total) _portalScroll = 0;
+                RefreshPortalView();
+                InvalidateIsland();
+                StartHold(12000);
+                _portalDragJustDone = true;
+                _mouseDown = false;
+                return true;
+            }
+            int pi = HitDualPortalRow(lp);
+            if (pi >= 0)
+            {
+                _portalDragIndex = pi;
+                _portalDragging = false;
+                _portalDragJustDone = false;
+                _portalPressPos = Cursor.Position;
+                Capture = true;
+                InvalidateIsland();
+                return true;
+            }
+            if (_media != null)
+            {
+                if (_media.CanControl && _dualMediaPrevRect.Contains(lp))
+                {
+                    _mediaPrevPressed = true;
+                    Capture = true;
+                    return true;
+                }
+                if (_media.CanControl && _dualMediaNextRect.Contains(lp))
+                {
+                    _mediaNextPressed = true;
+                    Capture = true;
+                    return true;
+                }
+                if (_dualMediaPlayRect.Contains(lp))
+                {
+                    _mediaPlayPressed = true;
+                    Capture = true;
+                    return true;
+                }
+                var hit = Rectangle.Inflate(_dualMediaBarRect, 4, 10);
+                if (_media.CanSeek && _media.DurationMs > 0 && _dualMediaBarRect.Width > 32 && hit.Contains(lp))
+                {
+                    _mediaScrubbing = true;
+                    Capture = true;
+                    _tapDownHandled = true;
+                    MediaScrubAt(lp.X);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void HandleDualClick(Point lp)
+        {
+            var portalRect = DualLogicalCardRect(Kind.Portal);
+            if (portalRect.Contains(lp))
+            {
+                int pi = HitDualPortalRow(lp);
+                if (pi >= 0)
+                {
+                    var it = PortalHub.GetAt(_portalScroll + pi);
+                    if (it != null && (File.Exists(it.CachePath) || Directory.Exists(it.CachePath)))
+                    {
+                        try { Process.Start("explorer.exe", "/select,\"" + it.CachePath + "\""); }
+                        catch (Exception ex) { Log.W("传送门定位失败：" + ex.Message); }
+                    }
+                    return;
+                }
+            }
+            // 两张卡各自完整；点任意卡片空白或两张卡之间的缝隙 = 整体收起。
+            // 不做主副换位（换位会把两张卡上下对调，观感像内容突然跳走）。
+            Collapse();
+        }
+
         private void ClickIsland(Point lp)
         {
+            // ui209：双独立卡态自己处理热区/行定位/收起，不走“副卡摘要行点击提主卡”。
+            if (IsDualNow && !_growing && !_closePulse)
+            {
+                HandleDualClick(lp);
+                return;
+            }
             // 多卡态：点哪张副卡就把它提成主卡，走中间的交叉淡出/展开过渡，
             // 不再让副卡点击直接收起整组。
-            if (_kind != Kind.Idle && _extras.Count > 0)
+            if (_kind != Kind.Idle && _extras.Count > 0 && !IsDualNow)
             {
                 for (int i = 0; i < _extras.Count; i++)
                 {
@@ -7195,7 +8995,10 @@ namespace LDD
                         int ehold = ek == Kind.Game ? Math.Max(600, CFG.C.ExpandHoldMs)
                             : (ek == Kind.Ai ? (_ai != null && (_ai.Working || _ai.Foreground) ? 0 : 9000)
                             : (ek == Kind.Media ? 8000
-                            : (ek == Kind.Device ? Math.Max(1500, Math.Min(15000, CFG.C.DeviceHoldMs)) : 6000)));
+                            : (ek == Kind.Portal ? 12000
+                            : (ek == Kind.Device ? Math.Max(1500, Math.Min(15000, CFG.C.DeviceHoldMs))
+                            : (ek == Kind.Clock ? ((HasRunningTimer(_winClock, ClockHub.NowFileTimeMs) || _winClock.RingingTimer != null || _winClock.RingingAlarm != null) ? 0 : 9000)
+                            : 6000)))));
                         Show(ek, ehold);
                         return;
                     }
@@ -7251,6 +9054,7 @@ namespace LDD
                     Collapse();
                     break;
                 case Kind.Device:
+                    RememberManualCompact(Kind.Device);
                     if (_device != null && !string.IsNullOrWhiteSpace(_device.Action))
                     {
                         try { Process.Start(new ProcessStartInfo(_device.Action) { UseShellExecute = true }); }
@@ -7260,24 +9064,29 @@ namespace LDD
                     break;
                 case Kind.Idle:
                 {
-                    // 常驻胶囊里排着的多个小图标：点哪个就展开哪个，
-                    // 其余仍在发生的内容继续由 PrepareExtras 收到同一壳下方。
+                    // 常驻紧凑胶囊里的图标：点哪个就展开哪个，并解除这条“手动收起”记忆。
                     for (int i = 0; i < _idleBadgeRects.Count && i < _idleBadgeKinds.Count; i++)
                     {
                         if (_idleBadgeRects[i].Contains(lp))
                         {
                             Kind k = _idleBadgeKinds[i];
+                            ClearManualCompact(k);
                             int hold = k == Kind.Game ? Math.Max(600, CFG.C.ExpandHoldMs)
-                                : (k == Kind.Ai ? (_ai != null && (_ai.Working || _ai.Foreground) ? 0 : 9000)
+                                : (k == Kind.Ai ? (_ai != null && _ai.Working ? 0 : 9000)
                                 : (k == Kind.Media ? 8000 : (k == Kind.Portal ? 12000
-                                : (k == Kind.Device ? Math.Max(1500, Math.Min(15000, CFG.C.DeviceHoldMs)) : 6000))));
+                                : (k == Kind.Device ? Math.Max(1500, Math.Min(15000, CFG.C.DeviceHoldMs))
+                                : (k == Kind.Extract ? (_extract != null && _extract.Working ? 0 : 6000)
+                                : (k == Kind.Clock ? ((HasRunningTimer(_winClock, ClockHub.NowFileTimeMs) || _winClock.RingingTimer != null || _winClock.RingingAlarm != null) ? 0 : 9000)
+                                : 6000))))));
                             Show(k, hold);
                             return;
                         }
                     }
-                    if (_media != null && !string.IsNullOrEmpty(_media.Title)) Show(Kind.Media, 8000);
+                    if (_extract != null && _extract.Working) Show(Kind.Extract, 0);
+                    else if (_media != null && !string.IsNullOrEmpty(_media.Title)) Show(Kind.Media, 8000);
                     else if (_ai != null && (_ai.Working || _ai.Foreground || ((_ai.Done || _ai.Failed) && Environment.TickCount64 - _aiStart < 120000)))
                         Show(Kind.Ai, (_ai.Working || _ai.Foreground) ? 0 : 9000);
+                    else if (_device != null && _device.Connected && _deviceAt > 0) Show(Kind.Device, Math.Max(1500, Math.Min(15000, CFG.C.DeviceHoldMs)));
                     else if (_game != null && !string.IsNullOrWhiteSpace(_game.Name)) Show(Kind.Game, Math.Max(600, CFG.C.ExpandHoldMs));
                     else if (_notify != null && Environment.TickCount64 - _notifyAt < 15000) Show(Kind.Notify, 6000);
                     else if (PortalHub.Count > 0) Show(Kind.Portal, 12000);
@@ -7296,7 +9105,8 @@ namespace LDD
                     }
                     else
                     {
-                        Collapse();
+                        // ui205：用户手动把进行中的任务收回 → 记住“只留紧凑胶囊”，后续进度心跳不再自动展开。
+                        UserCollapse();
                     }
                     break;
             }
@@ -7747,6 +9557,8 @@ namespace LDD
                 case Kind.Clean: DrawClean(g, primary); break;
                 case Kind.Portal: DrawPortal(g, primary); break;
                 case Kind.Device: DrawDevice(g, primary); break;
+                case Kind.Extract: DrawExtract(g, primary); break;
+                case Kind.Clock: DrawClock(g, primary); break;
                 case Kind.Ai:
                     // 构建静态基图时，工作态的 spinner 必须留给每帧动态叠加；
                     // 完成态的打勾是静态的，仍然画进基图。
@@ -7754,6 +9566,8 @@ namespace LDD
                     break;
                 default: DrawIdle(g, r); break;
             }
+            if (_kind == Kind.Idle && CFG.C.Mode != IslandMode.Notch && !_idleStaticBuild)
+                DrawIdleOrnaments(g, r);
             if (_kind != Kind.Idle && _extras.Count > 0)
             {
                 DrawExtraCards(g, r);
@@ -7836,10 +9650,27 @@ namespace LDD
                 case Kind.Media:
                 {
                     var m = _media;
-                    // ui179：副卡媒体行改用音符图标（旧的三柱在 18px 高度下会被看成三个圆点）。
+                    // ui208：副卡媒体行 = 音符 + 标题；播放中右侧画 3 根实时频谱柱（跟随真实音乐），
+                    // 暂停显示“已暂停”，不再只留一个静态“播放中”标签。
                     IslandGlyphs.MusicNote(g, new RectangleF(x, y - 1, 22, 22), Color.FromArgb(232, Mono));
-                    Txt(g, m == null ? "音乐" : m.Title, _fNormal, c1, new Rectangle(x + 36, y, r.Width - 180, 21));
-                    Txt(g, m == null ? "" : (m.Playing ? "播放中" : "已暂停"), _fSmall, c2, new Rectangle(r.Width - 112, y + 1, 90, 18));
+                    bool playing = m != null && m.Playing;
+                    Txt(g, m == null ? "音乐" : m.Title, _fNormal, c1,
+                        new Rectangle(x + 36, y, r.Width - (playing ? 108 : 180), 21));
+                    if (playing)
+                        DrawMiniEq(g, new Rectangle(r.Width - 50, r.Top + Math.Max(6, (r.Height - 20) / 2) - 1, 32, 22), Mono);
+                    else
+                        Txt(g, m == null ? "" : "已暂停", _fSmall, c2, new Rectangle(r.Width - 112, y + 1, 90, 18));
+                    break;
+                }
+                case Kind.Portal:
+                {
+                    // ui208：传送门可作为副卡与媒体同栈显示，一行摘要：托盘图标 + 数量 + 占用。
+                    IslandGlyphs.TrayIn(g, new RectangleF(x, y - 1, 22, 22), Color.FromArgb(232, Mono));
+                    Txt(g, "传送门 · " + PortalHub.Count + " 个文件", _fNormal, c1,
+                        new Rectangle(x + 36, y, Math.Max(80, r.Width - 200), 21));
+                    Txt(g, FmtBytes(PortalHub.TotalBytes), _fSmall, c2,
+                        new Rectangle(r.Width - 112, y + 1, 90, 18),
+                        new StringFormat { Alignment = StringAlignment.Far });
                     break;
                 }
                 case Kind.Ai:
@@ -7944,6 +9775,45 @@ namespace LDD
                     string right = d.Battery >= 0 ? ("电量 " + Math.Max(0, Math.Min(100, d.Battery)) + "%") : (d.Connected ? "已连接" : "已断开");
                     Txt(g, right, _fSmall, d.LowBattery ? Color.FromArgb(255, 190, 110) : c2,
                         new Rectangle(r.Width - 136, r.Top + 25, 112, 18), new StringFormat { Alignment = StringAlignment.Far });
+                    break;
+                }
+                case Kind.Clock:
+                {
+                    var s = _winClock;
+                    long nowFt = ClockHub.NowFileTimeMs;
+                    var ringT = s != null ? s.RingingTimer : null;
+                    var ringA = s != null ? s.RingingAlarm : null;
+                    bool ringing = ringT != null || ringA != null;
+                    Color ac = ringing ? Color.FromArgb(255, 132, 96) : CardAccent(Kind.Clock);
+                    DrawClockGlyph(g, new RectangleF(x - 1, y - 1, 22, 22), ringA != null && ringT == null, ac);
+                    string label;
+                    string right = "";
+                    if (ringing)
+                    {
+                        label = ringA != null && ringT == null
+                            ? "闹钟响铃中 · " + (string.IsNullOrWhiteSpace(ringA.Name) ? "时间到" : ringA.Name)
+                            : "计时器响铃中 · " + (string.IsNullOrWhiteSpace(ringT.Name) ? "时间到" : ringT.Name);
+                    }
+                    else
+                    {
+                        var t = s != null ? s.PrimaryTimer(nowFt) : null;
+                        if (t != null)
+                        {
+                            label = "计时器 · " + (string.IsNullOrWhiteSpace(t.Name) ? "计时" : t.Name) + (t.IsPaused ? " · 已暂停" : "");
+                            right = ClockHub.FormatRemaining(t.RemainingMs(nowFt), t.IsRunning);
+                        }
+                        else
+                        {
+                            ClockAlarmItem a = null;
+                            DateTime next = s != null ? s.NextAlarmAt(DateTime.Now, out a) : DateTime.MaxValue;
+                            label = a != null ? ("闹钟 · " + (string.IsNullOrWhiteSpace(a.Name) ? "已开启" : a.Name)) : "时钟";
+                            right = a != null ? string.Format("{0:00}:{1:00}", a.Hour, a.Minute) : "";
+                        }
+                    }
+                    Txt(g, label, _fNormal, c1, new Rectangle(x + 30, y, Math.Max(60, r.Width - 190), 21));
+                    if (right.Length > 0)
+                        TxtNum(g, right, _fBold, ringing ? ac : c1, new Rectangle(r.Width - 126, y, 104, 21),
+                            new StringFormat { Alignment = StringAlignment.Far, FormatFlags = StringFormatFlags.NoWrap });
                     break;
                 }
                 default:
@@ -8462,6 +10332,8 @@ namespace LDD
                 case Kind.Clean: return Color.FromArgb(92, 214, 194);
                 case Kind.Volume: return Color.FromArgb(244, 132, 178);
                 case Kind.Device: return Color.FromArgb(110, 204, 255);
+                case Kind.Extract: return Color.FromArgb(255, 196, 120);
+                case Kind.Clock: return Color.FromArgb(255, 198, 92);
                 default: return Color.FromArgb(152, 186, 238);
             }
         }
@@ -8967,10 +10839,9 @@ namespace LDD
 
         private void DrawTopBar(Graphics g, Rectangle r)
         {
-            // 常驻但没有任何动态内容时，胶囊不画时钟、待机文字或呼吸球；
-            // 只保留材质壳，右侧徽标只在有实际内容时才出现。
-            if (_kind == Kind.Idle && CFG.C.Mode != IslandMode.Notch && !_idleStaticBuild)
-                DrawIdleOrnaments(g, r);
+            // ui205：常驻顶栏的紧凑胶囊改由 DrawIdle（静态基图）+ DrawIdleOrnaments（动态叠加）
+            // 统一绘制，这里不再提前画，避免动态图标被基准图层盖住或重复画两遍。
+            if (_kind == Kind.Idle) return;
         }
 
         private void DrawIdleOrnaments(Graphics g, Rectangle r)
@@ -8987,88 +10858,337 @@ namespace LDD
                         r.Top + (r.Height - sz.Height) / 2f);
                 return;
             }
-            // 没有任何待处理内容时，常驻态保持纯空白；
-            // 不画左侧引导球、光环或呼吸尾迹。
-            if (ActiveContentKinds().Count == 0) return;
-
-            var accent = Mono;
-            float cx = 18f, cy = r.Height / 2f;
-            long now = Environment.TickCount64;
-            // ui179：旧版“液态引导球 + 尾迹”看起来是一团白色云块，换成
-            // 一颗会呼吸的指示点 + 向外散开后淡出的涟漪环（实时状态语义）。
-            if (ThemePalette.IsLowCost(CFG.C.Theme))
-            {
-                using (var b = new SolidBrush(accent))
-                    g.FillEllipse(b, cx - 2.4f, cy - 2.4f, 4.8f, 4.8f);
-                return;
-            }
-            float burst = 0f;
-            if (_idleStaticBuild) { using (var b = new SolidBrush(accent)) g.FillEllipse(b, cx - 2.7f, cy - 2.7f, 5.4f, 5.4f); return; }
-            if (_idleBadgeKinds.Count > 0 && _badgeBurstAt > 0 && now - _badgeBurstAt < MotionToken.Standard)
-            {
-                float bt = MotionToken.Clamp01((now - _badgeBurstAt) / (float)MotionToken.Standard);
-                burst = (float)MotionToken.EaseOutBack(bt, 1.0);
-            }
-            float breath = (float)(0.5 + 0.5 * Math.Sin((now % 2400) / 2400.0 * Math.PI * 2));
-            // 涟漪：每 2400ms 从核心外扩一圈，平方淡出，干净不拖尾。
-            double ru = (now % 2400) / 2400.0;
-            float rr = 3.6f + (float)(ru * 5.4) + 1.2f * burst;
-            int ra = (int)((1 - ru) * (1 - ru) * 96);
-            if (ra > 2)
-                using (var pen = new Pen(Color.FromArgb(ra, accent), 1.2f))
-                    g.DrawEllipse(pen, cx - rr, cy - rr, rr * 2f, rr * 2f);
-            float cr = 2.5f + 0.25f * breath + 0.9f * burst;
-            using (var b = new SolidBrush(Color.FromArgb(190 + (int)(56 * breath), accent)))
-                g.FillEllipse(b, cx - cr, cy - cr, cr * 2f, cr * 2f);
+            // ui205：Apple 灵动岛式紧凑胶囊的动态叠加层。静态图标在 DrawIdle/缓存基图中，
+            // 这里每帧只在同一坐标重画会动的部分（AI 转圈/音频均衡/未知进度脉冲/铃铛摆动），
+            // 不动任务数量时绝不改变胶囊尺寸。
+            var items = CompactItems();
+            if (items.Count == 0) return;
+            DrawCompactCapsule(g, r, items, false);
         }
 
         private void DrawIdle(Graphics g, Rectangle r)
         {
             var c2 = Color.FromArgb(ThemePalette.UsesBackdrop(CFG.C.Theme) ? 250 : 218, Mono);
-            var active = ActiveContentKinds();
             _idleBadgeKinds.Clear();
             _idleBadgeRects.Clear();
-            string activeKey = string.Join(",", active);
+            // 暴力模式文字由 DrawIdleOrnaments 每帧画，基图保持空白。
+            if (CFG.C.BrutalMode) return;
+            var items = CompactItems();
+            string activeKey = "";
+            for (int i = 0; i < items.Count; i++) activeKey += (int)items[i].Kind + ":" + (items[i].Kind == Kind.Clock ? "clock" : items[i].Text) + ",";
             long now = Environment.TickCount64;
             if (!_idleStaticBuild && activeKey != _badgeKey)
             {
                 _badgeKey = activeKey;
                 _badgeBurstAt = now;
-                if (active.Count > 0) Kick();
+                if (items.Count > 0) Kick();
             }
-            float badgeScale = 1f;
-            if (!_idleStaticBuild && active.Count > 0 && now - _badgeBurstAt < MotionToken.Standard)
+            // 没有任何运行中的内容：常驻胶囊保持纯空白，只留材质壳。
+            if (items.Count == 0) return;
+            DrawCompactCapsule(g, r, items, true);
+        }
+
+        // ---------- ui205：Apple 灵动岛式紧凑胶囊绘制 ----------
+
+        private void CompactMetrics(Rectangle r, int n, out float id, out float inset, out float cy)
+        {
+            id = Math.Max(10f, Math.Min(30f, (float)Math.Round(r.Height * 0.60f)));
+            if (n >= 3) id = Math.Min(id, r.Width / 5.2f);
+            else if (n == 2) id = Math.Min(id, r.Width / 4.4f);
+            else id = Math.Min(id, r.Width / 3.4f);
+            inset = Math.Max(5f, (float)Math.Round(r.Height * 0.34f));
+            inset = Math.Min(inset, Math.Max(5f, r.Width * 0.12f));
+            cy = r.Top + r.Height / 2f;
+        }
+
+        private bool CompactItemDynamic(Kind k)
+        {
+            // ui207：媒体主图标固定是静态音乐符号（MusicNote），不再因播放中变动态均衡条。
+            // 播放律动只画在右侧状态位/尾部图标上，避免胶囊两端都出现音律条。
+            if (k == Kind.Media) return false;
+            if (k == Kind.Ai && _ai != null) return _ai.Working && _ai.Icon == null;
+            return false;
+        }
+
+        private bool CompactTrailDynamic(Kind k)
+        {
+            // 多任务时媒体只可能出现在右侧尾随图标位：播放中由真实频谱驱动，走动态层。
+            if (k == Kind.Media && _media != null) return _media.Playing;
+            // 时钟尾随文字每秒变化，图标+文字都走动态层，避免静态缓存里的旧秒数。
+            if (k == Kind.Clock) return true;
+            return CompactItemDynamic(k);
+        }
+
+        // 左侧主图标：媒体永远是静态音符；其余沿用 DrawCompactGlyph 的分支。
+        private void DrawCompactMainGlyph(Graphics g, RectangleF box, Kind k)
+        {
+            if (k == Kind.Media)
             {
-                float bt = MotionToken.Clamp01((now - _badgeBurstAt) / (float)MotionToken.Standard);
-                badgeScale = 0.78f + 0.22f * (float)MotionToken.EaseOutBack(bt, 1.25);
+                var gb = new RectangleF(box.X + box.Width * 0.05f, box.Y + box.Height * 0.05f,
+                    box.Width * 0.90f, box.Height * 0.90f);
+                IslandGlyphs.MusicNote(g, gb, Color.FromArgb(240, Mono));
+                return;
             }
-            // 没有实际动态内容时，常驻胶囊只保留材质壳：
-            // 不画“待机”文字、不画时间、不画任何提示图标。
-            if (active.Count == 0) return;
+            DrawCompactGlyph(g, box, k);
+        }
 
-            string tip = active.Count == 1 ? BadgeLabel(active[0]) : active.Count + " 项动态";
-            int rightReserve = 88;
-            var tipRect = new Rectangle(35, (int)(r.Height / 2f) - 9,
-                Math.Max(60, r.Width - rightReserve - 28), 18);
-            using (var b = new SolidBrush(Color.FromArgb(176, 0, 0, 0)))
-                g.DrawString(tip, _fNormal, b, new Rectangle(tipRect.X + 1, tipRect.Y + 1, tipRect.Width, tipRect.Height), _sf);
-            using (var b = new SolidBrush(c2))
-                g.DrawString(tip, _fNormal, b, tipRect, _sf);
-
-            // 未展开时，多条内容全部收进常驻胶囊里：最多 3 枚 20px 圆形徽标。
-            int n = Math.Min(3, active.Count);
-            int iw = 20, gap = 4;
-            int total = n * iw + (n - 1) * gap;
-            int x = r.Width - total - 10;
-            int y = (r.Height - iw) / 2;
-            for (int i = 0; i < n; i++)
+        private void DrawBitmapRound(Graphics g, Bitmap bmp, RectangleF box, float rad)
+        {
+            if (bmp == null || box.Width < 2f || box.Height < 2f) return;
+            var oldIm = g.InterpolationMode;
+            var st = g.Save();
+            try
             {
-                var box = new Rectangle(x + i * (iw + gap), y, iw, iw);
-                DrawIdleBadge(g, box, active[i], badgeScale);
-                _idleBadgeKinds.Add(active[i]);
-                // 只有一条动态时，整条文字区也算它的热区：常驻写着“3 项”，
-                // 点这几个字却落到“性能卡”上，是最容易被当成 bug 的错位。
-                _idleBadgeRects.Add(n == 1 ? Rectangle.Union(box, tipRect) : box);
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                using (var path = IslandGlyphs.RRect(box, rad))
+                {
+                    g.SetClip(path, CombineMode.Intersect);
+                    g.DrawImage(bmp, box);
+                }
+            }
+            catch { }
+            finally { g.Restore(st); g.InterpolationMode = oldIm; }
+        }
+
+        private void DrawCompactGlyph(Graphics g, RectangleF box, Kind k)
+        {
+            var ink = Color.FromArgb(240, Mono);
+            long now = Environment.TickCount64;
+            if (k == Kind.Ai && _ai != null && _ai.Icon != null)
+            {
+                DrawBitmapRound(g, _ai.Icon, box, box.Width * 0.27f);
+                return;
+            }
+            if (k == Kind.Extract && _extractIcon != null)
+            {
+                DrawBitmapRound(g, _extractIcon, box, box.Width * 0.27f);
+                return;
+            }
+            var gb = new RectangleF(box.X + box.Width * 0.05f, box.Y + box.Height * 0.05f, box.Width * 0.90f, box.Height * 0.90f);
+            switch (k)
+            {
+                case Kind.Media:
+                    // 右侧/尾随的媒体状态：播放中画真实频谱律动条，暂停画暂停双竖线；
+                    // 左侧主图标由 DrawCompactMainGlyph 固定画 MusicNote。
+                    if (_media != null && _media.Playing)
+                        DrawMiniEq(g, new Rectangle((int)box.X, (int)box.Y, (int)box.Width, (int)box.Height), Mono);
+                    else
+                        DrawPauseGlyph(g, box, ink);
+                    break;
+                case Kind.Ai:
+                    if (_ai != null && _ai.Done) IslandGlyphs.CheckBadge(g, gb, ink, true, 1f);
+                    else if (_ai != null && _ai.Failed) IslandGlyphs.CrossBadge(g, gb, ink, true, 1f);
+                    else if (_ai != null && _ai.Working)
+                    {
+                        if (!_idleStaticBuild && !_foregroundSnapshot)
+                            IslandGlyphs.Spinner(g, new Rectangle((int)gb.X, (int)gb.Y, (int)gb.Width, (int)gb.Height), 1.5f, ink, true);
+                    }
+                    else IslandGlyphs.Sparkle(g, gb, ink, 0.95f, 1f);
+                    break;
+                case Kind.Extract:
+                    IslandGlyphs.ArchiveBox(g, gb, ink, 1f);
+                    break;
+                case Kind.Device:
+                    if (_device != null)
+                        DeviceGlyphs.DrawTile(g, new RectangleF(box.X - 0.5f, box.Y - 0.5f, box.Width + 1f, box.Height + 1f), _device, now, _idleStaticBuild);
+                    else
+                    {
+                        using (var br = new SolidBrush(ink)) g.FillEllipse(br, gb);
+                    }
+                    break;
+                case Kind.Notify:
+                    IslandGlyphs.Bell(g, gb, ink, 0f);
+                    break;
+                case Kind.Portal:
+                    IslandGlyphs.TrayIn(g, gb, ink);
+                    break;
+                case Kind.Game:
+                    IslandGlyphs.Gamepad(g, gb, ink);
+                    break;
+                case Kind.Perf:
+                {
+                    float val = _perf != null && _perf.Cpu >= 0 ? Math.Min(100, _perf.Cpu) / 100f : 0.32f;
+                    IslandGlyphs.Gauge(g, gb, ink, val);
+                    break;
+                }
+                case Kind.Clock:
+                {
+                    var s = _winClock;
+                    bool ringing = s != null && (s.RingingTimer != null || s.RingingAlarm != null);
+                    bool alarm = s == null || (s.PrimaryTimer(ClockHub.NowFileTimeMs) == null);
+                    Color cac = ringing
+                        ? Color.FromArgb(255, 150, 112)
+                        : CardAccent(Kind.Clock);
+                    DrawClockGlyph(g, new RectangleF(box.X - 0.5f, box.Y - 0.5f, box.Width + 1f, box.Height + 1f), alarm, cac);
+                    break;
+                }
+                default:
+                    IslandGlyphs.Sparkle(g, gb, ink, 0.95f, 1f);
+                    break;
+            }
+        }
+
+        private void DrawCompactText(Graphics g, string s, float x, float cy, Font f, Color c, bool rightAlign)
+        {
+            if (string.IsNullOrEmpty(s)) return;
+            var sz = g.MeasureString(s, f);
+            float dx = rightAlign ? x - sz.Width : x;
+            float dy = cy - sz.Height / 2f;
+            using (var sh = new SolidBrush(Color.FromArgb(110, 0, 0, 0)))
+                g.DrawString(s, f, sh, dx + 0.7f, dy + 0.8f);
+            using (var br = new SolidBrush(c))
+                g.DrawString(s, f, br, dx, dy);
+        }
+
+        private void DrawCompactStatus(Graphics g, RectangleF box, Kind k, string text, bool staticPass)
+        {
+            var ink = Color.FromArgb(236, Mono);
+            long now = Environment.TickCount64;
+            if (k == Kind.Device)
+            {
+                if (staticPass) return; // 无电量文字时空心点每帧动态画
+                float r = Math.Max(1.8f, box.Width * 0.16f);
+                float breath = (float)(0.5 + 0.5 * Math.Sin((now % 2000) / 2000.0 * Math.PI * 2));
+                using (var b = new SolidBrush(Color.FromArgb(150 + (int)(90 * breath), Mono)))
+                    g.FillEllipse(b, box.X + box.Width / 2f - r, box.Y + box.Height / 2f - r, r * 2f, r * 2f);
+                return;
+            }
+            if (staticPass)
+            {
+                if (k == Kind.Media && (_media == null || !_media.Playing))
+                    DrawPauseGlyph(g, box, ink);
+                else if (k == Kind.Ai && _ai != null && _ai.Done) IslandGlyphs.CheckBadge(g, box, ink, true, 1f);
+                else if (k == Kind.Ai && _ai != null && _ai.Failed) IslandGlyphs.CrossBadge(g, box, ink, true, 1f);
+                else if (k == Kind.Extract && _extract != null && !_extract.Working) IslandGlyphs.CheckBadge(g, box, ink, true, 1f);
+                return;
+            }
+            // 动态状态：未知进度转圈 / 播放均衡器
+            if (k == Kind.Media && _media != null && _media.Playing)
+                DrawMiniEq(g, new Rectangle((int)box.X, (int)box.Y, (int)box.Width, (int)box.Height), Mono);
+            else if ((k == Kind.Ai && _ai != null && _ai.Working) || (k == Kind.Extract && _extract != null && _extract.Working))
+                IslandGlyphs.Spinner(g, new Rectangle((int)box.X, (int)box.Y, (int)box.Width, (int)box.Height), 1.5f, ink, true);
+        }
+
+        private void DrawCompactCapsule(Graphics g, Rectangle r, List<(Kind Kind, string Text, string Tip)> items, bool staticPass)
+        {
+            int total = items.Count;
+            if (total <= 0) return;
+            int n = Math.Min(3, total);
+            float id, inset, cy;
+            CompactMetrics(r, n, out id, out inset, out cy);
+            float gap = Math.Max(3f, (float)Math.Round(r.Height * 0.12f));
+            Font font = r.Height >= 34 ? _fNormal : _fSmall;
+            var ink = Color.FromArgb(238, Mono);
+            float iy = cy - id / 2f;
+            float leftX = r.Left + inset;
+
+            // 左侧主图标：缓存基图或非缓存整帧都画（动态项只在动态层画，避免残影）。
+            var left = items[0];
+            bool leftDyn = CompactItemDynamic(left.Kind);
+            if (staticPass)
+            {
+                if (!leftDyn) DrawCompactMainGlyph(g, new RectangleF(leftX, iy, id, id), left.Kind);
+            }
+            else
+            {
+                if (leftDyn) DrawCompactMainGlyph(g, new RectangleF(leftX, iy, id, id), left.Kind);
+            }
+
+            if (n == 1)
+            {
+                bool hasText = !string.IsNullOrEmpty(left.Text) && left.Text != "eq" && left.Text != "pause";
+                float rightEdge = r.Right - inset;
+                float statusSize = Math.Max(10f, id * 0.82f);
+                // ui208：媒体右侧律动条略放宽，和左侧音符图标视觉等重，三根柱不挤成一条。
+                float statusW = left.Kind == Kind.Media ? Math.Max(11f, id) : statusSize;
+                var statusBox = new RectangleF(rightEdge - statusW, cy - statusSize / 2f, statusW, statusSize);
+                if (hasText)
+                {
+                    if (left.Kind == Kind.Clock)
+                    {
+                        if (!staticPass) DrawCompactText(g, left.Text, rightEdge, cy, font, ink, true);
+                    }
+                    else if (staticPass) DrawCompactText(g, left.Text, rightEdge, cy, font, ink, true);
+                }
+                else
+                {
+                    DrawCompactStatus(g, statusBox, left.Kind, left.Text, staticPass);
+                }
+                if (staticPass)
+                {
+                    _idleBadgeKinds.Add(left.Kind);
+                    _idleBadgeRects.Add(new Rectangle(r.Left, r.Top, r.Width, r.Height));
+                }
+                return;
+            }
+
+            // 多任务：左 1 + 右侧最多 2 个图标（文本贴图标左侧），超出显示 +N。
+            string leftText = (left.Text == "eq" || left.Text == "pause") ? "" : left.Text;
+            float leftTextW = 0f;
+            if (!string.IsNullOrEmpty(leftText))
+            {
+                leftTextW = g.MeasureString(leftText, font).Width;
+                if (left.Kind == Kind.Clock)
+                {
+                    if (!staticPass) DrawCompactText(g, leftText, leftX + id + gap, cy, font, ink, false);
+                }
+                else if (staticPass) DrawCompactText(g, leftText, leftX + id + gap, cy, font, ink, false);
+            }
+            float leftHitW = Math.Max(r.Width / 2f, inset + id + gap + leftTextW + gap);
+            if (staticPass)
+            {
+                _idleBadgeKinds.Add(left.Kind);
+                _idleBadgeRects.Add(new Rectangle(r.Left, r.Top, Math.Min(r.Width, (int)Math.Ceiling(leftHitW)), r.Height));
+            }
+
+            float rightCursor = r.Right - inset;
+            var trailRects = new Rectangle[n];
+            for (int i = n - 1; i >= 1; i--)
+            {
+                var it = items[i];
+                string txt = (it.Text == "eq" || it.Text == "pause") ? "" : it.Text;
+                float tw = 0f;
+                if (!string.IsNullOrEmpty(txt)) tw = g.MeasureString(txt, font).Width;
+                float ix = rightCursor - id;
+                bool dyn = CompactTrailDynamic(it.Kind);
+                if (staticPass)
+                {
+                    if (!dyn) DrawCompactGlyph(g, new RectangleF(ix, iy, id, id), it.Kind);
+                }
+                else
+                {
+                    if (dyn) DrawCompactGlyph(g, new RectangleF(ix, iy, id, id), it.Kind);
+                }
+                if (!string.IsNullOrEmpty(txt))
+                {
+                    if (it.Kind == Kind.Clock) { if (!staticPass) DrawCompactText(g, txt, ix - gap, cy, font, ink, true); }
+                    else if (staticPass) DrawCompactText(g, txt, ix - gap, cy, font, ink, true);
+                }
+                float rectLeft = ix - (tw > 0 ? tw + gap : 0) - 3f;
+                trailRects[i] = new Rectangle((int)Math.Floor(rectLeft), r.Top,
+                    (int)Math.Ceiling(rightCursor - rectLeft), r.Height);
+                rightCursor = ix - (tw > 0 ? tw + gap : 0) - gap;
+            }
+            if (total > n)
+            {
+                string more = "+" + (total - n);
+                float moreW = staticPass ? g.MeasureString(more, font).Width : 16f;
+                if (staticPass)
+                {
+                    DrawCompactText(g, more, rightCursor - moreW, cy, font, Color.FromArgb(200, Mono), false);
+                    _idleBadgeKinds.Add(items[n].Kind);
+                    var mr = new Rectangle((int)Math.Floor(rightCursor - moreW - 2), r.Top, (int)Math.Ceiling(moreW + 4), r.Height);
+                    _idleBadgeRects.Add(mr);
+                }
+                rightCursor -= moreW + gap;
+            }
+            if (staticPass)
+            {
+                for (int i = 1; i < n; i++)
+                {
+                    _idleBadgeKinds.Add(items[i].Kind);
+                    _idleBadgeRects.Add(trailRects[i]);
+                }
             }
         }
 
@@ -9180,39 +11300,72 @@ namespace LDD
             finally { g.Restore(st); }
         }
 
+        private void DrawPauseGlyph(Graphics g, RectangleF box, Color c)
+        {
+            float bw = Math.Max(2.2f, box.Width * 0.25f);
+            float gap = Math.Max(1.2f, box.Width * 0.16f);
+            float h = box.Height * 0.64f;
+            float total = bw * 2f + gap;
+            float x0 = box.X + (box.Width - total) / 2f;
+            float y0 = box.Y + (box.Height - h) / 2f;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var b = new SolidBrush(Color.FromArgb(236, c)))
+            {
+                using (var p1 = IslandGlyphs.RRect(new RectangleF(x0, y0, bw, h), bw / 2f)) g.FillPath(b, p1);
+                using (var p2 = IslandGlyphs.RRect(new RectangleF(x0 + bw + gap, y0, bw, h), bw / 2f)) g.FillPath(b, p2);
+            }
+        }
+
         private void DrawMiniEq(Graphics g, Rectangle r, Color c)
         {
-            // 三根圆头均衡器柱：有真实频谱时用真实值；仅“正在播放”时给一段
-            // 低幅、相位错开的呼吸波（这是图标自身的播放动效，不是伪造频谱数据）。
+            // ui211：三根圆头柱 = 低/中/高 三段各自真实频谱的 RMS。
+            // AudioHub 已改成“每段相对自身慢速均值”的 0..1 归一，三组都落在相近的中等
+            // 高度并各自起伏；不再用 (bv-0.62)/0.36 那种固定门槛把高频压成一个小圆点。
             int n = 3;
-            float gap = Math.Max(2f, r.Width * 0.11f);
-            float bw = Math.Max(2.4f, (r.Width - (n - 1) * gap) / n);
+            float gap = Math.Max(1.0f, r.Width * 0.085f);
+            float bw = Math.Max(2.0f, (r.Width - (n - 1) * gap) / n);
             float[] bands = _bands;
-            bool live = _media != null && _media.Playing && bands != null && bands.Length > 0;
-            float peak = 0;
-            if (live)
-                foreach (var x in bands) peak = Math.Max(peak, x);
-            live = live && peak > 0.05f;
-            bool breathe = _media != null && _media.Playing && !live;
-            double t = (Environment.TickCount64 % 1100) / 1100.0;
+            Span<float> gv = stackalloc float[3];
+            float peak = 0f;
+            if (bands != null && bands.Length >= 3)
+            {
+                // 28 段按频率大致分为：低 0..7（55~250Hz）、中 8..16（250Hz~2kHz）、高 17..27（2k~16kHz）。
+                int[] cuts = { 0, 8, 17, bands.Length };
+                for (int i = 0; i < n; i++)
+                {
+                    int a0 = Math.Min(bands.Length - 1, cuts[i]);
+                    int a1 = Math.Min(bands.Length, cuts[i + 1]);
+                    double sq = 0; int cnt = 0;
+                    for (int j = a0; j < a1; j++)
+                    {
+                        float bv = (float)Math.Max(0f, Math.Min(1f, bands[j]));
+                        sq += bv * bv; cnt++;
+                    }
+                    gv[i] = cnt > 0 ? (float)Math.Sqrt(sq / cnt) : 0f;
+                    if (gv[i] > peak) peak = gv[i];
+                }
+            }
+            // 整排静音时 AudioHub 输出已经归零；极低电平时退回较矮的静态基线（半透明）。
+            bool live = bands != null && bands.Length >= 3 && peak > 0.075f;
+            float[] gGain = { 1.00f, 1.04f, 1.08f };
+            float[] rest = { 0.16f, 0.26f, 0.20f };
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var b = new SolidBrush(Color.FromArgb(232, c)))
+            using (var b = new SolidBrush(Color.FromArgb(live ? 236 : 120, c)))
             {
                 for (int i = 0; i < n; i++)
                 {
                     double v;
                     if (live)
                     {
-                        int a0 = i * bands.Length / n, a1 = (i + 1) * bands.Length / n;
-                        float mx = 0;
-                        for (int j = a0; j < a1 && j < bands.Length; j++) mx = Math.Max(mx, bands[j]);
-                        v = Math.Max(0.34, Math.Min(1, mx));
+                        double shape = Math.Min(1.0, gv[i] * gGain[i % gGain.Length]);
+                        // ui211：底 0.10、幂 1.35 的折中——三根柱能拉开高低差（约 28%~90%），
+                        // 又不会把安静的频段压成一个小圆点。三根都持续可见、各自跟随律动。
+                        v = 0.10 + 0.90 * Math.Pow(shape, 1.35);
+                        if (v < 0.10) v = 0.10;
+                        if (v > 1.0) v = 1.0;
                     }
-                    else if (breathe)
-                        v = 0.42 + 0.34 * Math.Sin(t * Math.PI * 2 + i * 1.15);
-                    else
-                        v = 0.32 + i * 0.12;
-                    int h = Math.Max(4, (int)Math.Round(r.Height * Math.Max(0.22, Math.Min(1.0, v))));
+                    else v = rest[i % rest.Length];
+                    float h = Math.Max(3f, (float)Math.Round(r.Height * v));
                     var bar = new RectangleF(r.X + i * (bw + gap), r.Bottom - h, bw, h);
                     using (var p = IslandGlyphs.RRect(bar, bw / 2f)) g.FillPath(b, p);
                 }
@@ -9734,12 +11887,15 @@ private void DrawNotch(Graphics g, Rectangle r)
                             using (var b = new SolidBrush(ac))
                                 DrawRound(g, b, new Rectangle(bar.X, bar.Y, fill, bar.Height), 2);
                             int kx = bar.X + fill;
-                            using (var b = new SolidBrush(Color.FromArgb(44, ac)))
-                                g.FillEllipse(b, kx - 8, 40, 16, 15);
-                            using (var b = new SolidBrush(Color.FromArgb(248, 250, 252, 255)))
-                                g.FillEllipse(b, kx - 4, 44, 8, 8);
-                            using (var pen = new Pen(Color.FromArgb(170, ac), 1.2f))
-                                g.DrawEllipse(pen, kx - 4, 44, 8, 8);
+                            if (m.CanSeek)
+                            {
+                                using (var b = new SolidBrush(Color.FromArgb(44, ac)))
+                                    g.FillEllipse(b, kx - 8, 40, 16, 15);
+                                using (var b = new SolidBrush(Color.FromArgb(248, 250, 252, 255)))
+                                    g.FillEllipse(b, kx - 4, 44, 8, 8);
+                                using (var pen = new Pen(Color.FromArgb(170, ac), 1.2f))
+                                    g.DrawEllipse(pen, kx - 4, 44, 8, 8);
+                            }
                         }
                         else
                         {
@@ -10689,26 +12845,29 @@ private void DrawNotify(Graphics g, Rectangle r)
             {
                 int fill = Math.Max(1, (int)(bar.Width * pct));
                 using (var b = new SolidBrush(accent)) DrawRound(g, b, new Rectangle(bar.X, bar.Y, fill, bar.Height), 4);
-                // 流体云式追光：进度头带一层很轻的扩散光，不改变布局也不增加文字。
+                // 流体云式追光 + 可拖动圆形把手：只有播放器真的支持 SMTC 跳转时才画，
+                // 否则给了把手却拖不动，会让人以为 LDD 坏了（网易云时间轴全 0，不支持跳转）。
                 int kx = bar.X + (int)(bar.Width * pct);
-                if (m.Playing)
+                if (m.CanSeek)
                 {
-                    double glowPh = (Environment.TickCount64 % 1400) / 1400.0;
-                    float pulse = 0.5f + 0.5f * (float)Math.Sin(glowPh * Math.PI * 2);
-                    int a1 = 18 + (int)(14 * pulse);
-                    int a2 = 36 + (int)(22 * pulse);
-                    using (var b = new SolidBrush(Color.FromArgb(a1, accent)))
-                        g.FillEllipse(b, kx - 11, bar.Y - 6, 22, 19);
-                    using (var b = new SolidBrush(Color.FromArgb(a2, accent)))
-                        g.FillEllipse(b, kx - 7, bar.Y - 4, 14, 15);
-                    using (var b = new SolidBrush(Color.FromArgb(190, 245, 250, 255)))
-                        g.FillEllipse(b, kx - 2, bar.Y + 1, 4, 4);
+                    if (m.Playing)
+                    {
+                        double glowPh = (Environment.TickCount64 % 1400) / 1400.0;
+                        float pulse = 0.5f + 0.5f * (float)Math.Sin(glowPh * Math.PI * 2);
+                        int a1 = 18 + (int)(14 * pulse);
+                        int a2 = 36 + (int)(22 * pulse);
+                        using (var b = new SolidBrush(Color.FromArgb(a1, accent)))
+                            g.FillEllipse(b, kx - 11, bar.Y - 6, 22, 19);
+                        using (var b = new SolidBrush(Color.FromArgb(a2, accent)))
+                            g.FillEllipse(b, kx - 7, bar.Y - 4, 14, 15);
+                        using (var b = new SolidBrush(Color.FromArgb(190, 245, 250, 255)))
+                            g.FillEllipse(b, kx - 2, bar.Y + 1, 4, 4);
+                    }
+                    using (var b = new SolidBrush(Color.FromArgb(245, 250, 252, 255)))
+                        g.FillEllipse(b, kx - 5, bar.Y - 2, 11, 11);
+                    using (var pen = new Pen(Color.FromArgb(150, accent), 1))
+                        g.DrawEllipse(pen, kx - 5, bar.Y - 2, 11, 11);
                 }
-                // 可拖动圆形把手
-                using (var b = new SolidBrush(Color.FromArgb(245, 250, 252, 255)))
-                    g.FillEllipse(b, kx - 5, bar.Y - 2, 11, 11);
-                using (var pen = new Pen(Color.FromArgb(150, accent), 1))
-                    g.DrawEllipse(pen, kx - 5, bar.Y - 2, 11, 11);
             }
             else
             {
@@ -10859,6 +13018,397 @@ private void DrawNotify(Graphics g, Rectangle r)
             }
         }
 
+        private void DrawExtract(Graphics g, Rectangle r)
+        {
+            var ex = _extract;
+            if (ex == null) { DrawIdle(g, r); return; }
+            var accent = CardAccent(Kind.Extract);
+            bool done = ex.Done;
+            bool stopped = !ex.Working && !ex.Done;
+            Color ac = done ? Color.FromArgb(150, 232, 176) : (stopped ? Color.FromArgb(255, 150, 126) : accent);
+            var c1 = Color.FromArgb(242, 244, 250);
+            var c2 = Color.FromArgb(172, 178, 190);
+            long now = Environment.TickCount64;
+
+            // 左侧应用/压缩包图标瓦片
+            int tileS = 68;
+            var tile = new Rectangle(16, Math.Max(8, (r.Height - tileS) / 2), tileS, tileS);
+            using (var b = new SolidBrush(Color.FromArgb(26, ac))) DrawRound(g, b, tile, 20);
+            using (var pen = new Pen(Color.FromArgb(78, ac), 1f)) DrawRound(g, pen, tile, 20);
+            if (_extractIcon != null)
+                DrawBitmapRound(g, _extractIcon, new RectangleF(tile.X + 9, tile.Y + 9, tile.Width - 18, tile.Height - 18), 12f);
+            else
+                IslandGlyphs.ArchiveBox(g, new RectangleF(tile.X + 11, tile.Y + 11, tile.Width - 22, tile.Height - 22), ac, 1f);
+
+            int tx = 98;
+            int right = Math.Max(tx + 80, r.Width - 16);
+            string eyebrow = (string.IsNullOrWhiteSpace(ex.App) ? "解压" : ex.App) +
+                             (done ? " · 解压完成" : (stopped ? " · 解压已停止" : " · 正在解压"));
+            Txt(g, eyebrow, _fSmall, WithAlpha(ac, 0.96f), new Rectangle(tx, 7, right - tx, 16));
+            string title = string.IsNullOrWhiteSpace(ex.Archive) ? "压缩包" : ex.Archive;
+            Txt(g, title, _fBold, c1, new Rectangle(tx, 22, right - tx, 22));
+
+            bool known = ex.Percent >= 0 || done;
+            int pct = done ? 100 : Math.Max(0, Math.Min(100, _extractProgAnim.Int));
+            if (known)
+                TxtNum(g, pct + "%", _fBig, ac, new Rectangle(tx, 41, 130, 38));
+            else
+                Txt(g, "解压中…", _fBig, ac, new Rectangle(tx, 41, 130, 38));
+
+            string det = done ? "全部文件已解压完成"
+                : (stopped ? "解压窗口已关闭，未读到完成进度"
+                : (string.IsNullOrWhiteSpace(ex.Detail) ? "正在解压…" : ex.Detail));
+            Txt(g, det, _fSmall, c2, new Rectangle(Math.Min(tx + 112, right - 24), 55, Math.Max(20, right - Math.Min(tx + 112, right - 24)), 17));
+
+            // 底部进度条：已知百分比走平滑数值，未知时走不定长滑动段（不伪造百分比）。
+            int barW = Math.Max(40, right - tx);
+            var track = new Rectangle(tx, Math.Max(10, r.Height - 13), barW, 5);
+            using (var tb = new SolidBrush(Color.FromArgb(44, 48, 60))) DrawRound(g, tb, track, 3);
+            if (known)
+            {
+                double target = done ? 100.0 : pct;
+                int fill = target <= 0 ? 0 : Math.Max(3, (int)Math.Round(track.Width * target / 100.0));
+                if (fill > 0)
+                {
+                    fill = Math.Min(track.Width, fill);
+                    using (var fb = new SolidBrush(ac))
+                        DrawRound(g, fb, new Rectangle(track.X, track.Y, fill, track.Height), 3);
+                    // 进度头一颗小亮点，让条更像 ColorOS/Apple 的流动进度而不是死色块
+                    if (!done && !_foregroundSnapshot)
+                    {
+                        float glowR = 4.2f + (float)(0.8 * Math.Sin((now % 1200) / 1200.0 * Math.PI * 2));
+                        int hx = track.X + fill;
+                        using (var gb = new SolidBrush(Color.FromArgb(90, 255, 255, 255)))
+                            g.FillEllipse(gb, hx - glowR, track.Y + track.Height / 2f - glowR, glowR * 2f, glowR * 2f);
+                    }
+                }
+            }
+            else
+            {
+                int w = Math.Max(24, track.Width / 4);
+                double t = (now % 1150) / 1150.0;
+                double e = t < 0.5 ? 2 * t * t : 1 - Math.Pow(-2 * t + 2, 2) / 2;
+                int x = track.X + (int)((track.Width - w) * e);
+                using (var fb = new SolidBrush(WithAlpha(ac, 0.95f)))
+                    DrawRound(g, fb, new Rectangle(x, track.Y, w, track.Height), 3);
+            }
+        }
+
+        // ===================== ui215：ColorOS 流体云风格 时钟卡 =====================
+
+        private void DrawClockGlyph(Graphics g, RectangleF box, bool alarm, Color c)
+        {
+            float cx = box.X + box.Width / 2f;
+            float cy = box.Y + box.Height / 2f;
+            float s = Math.Min(box.Width, box.Height);
+            float r = s * 0.30f;
+            float pw = Math.Max(1.3f, s * 0.09f);
+            var st = g.Save();
+            try
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var pen = new Pen(c, pw))
+                using (var cap = new Pen(c, pw))
+                {
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    pen.LineJoin = LineJoin.Round;
+                    if (alarm)
+                    {
+                        // 双铃闹钟：表盘 + 两只铃 + 时针分针
+                        float ry = cy + s * 0.06f;
+                        g.DrawEllipse(pen, cx - r, ry - r, r * 2, r * 2);
+                        g.DrawLine(pen, cx, ry, cx, ry - r * 0.58f);
+                        g.DrawLine(pen, cx, ry, cx + r * 0.48f, ry + r * 0.18f);
+                        float br = r * 0.46f;
+                        g.DrawArc(pen, cx - r * 1.12f, ry - r * 1.42f, br * 2, br * 2, 150, 120);
+                        g.DrawArc(pen, cx + r * 1.12f - br * 2, ry - r * 1.42f, br * 2, br * 2, 270, 120);
+                        g.DrawLine(pen, cx - r * 0.55f, ry + r * 1.18f, cx - r * 0.82f, ry + r * 1.55f);
+                        g.DrawLine(pen, cx + r * 0.55f, ry + r * 1.18f, cx + r * 0.82f, ry + r * 1.55f);
+                    }
+                    else
+                    {
+                        // 计时器：秒表表盘 + 顶部按键 + 指针
+                        float ry = cy + s * 0.055f;
+                        g.DrawEllipse(pen, cx - r, ry - r, r * 2, r * 2);
+                        g.DrawLine(pen, cx, ry, cx, ry - r * 0.62f);
+                        g.DrawLine(pen, cx, ry, cx + r * 0.46f, ry + r * 0.12f);
+                        g.DrawLine(pen, cx - r * 0.30f, ry - r * 1.24f, cx + r * 0.30f, ry - r * 1.24f);
+                        g.DrawLine(pen, cx, ry - r * 1.24f, cx, ry - r * 1.55f);
+                        g.DrawLine(pen, cx + r * 0.96f, ry - r * 0.94f, cx + r * 1.16f, ry - r * 0.72f);
+                    }
+                }
+            }
+            finally { g.Restore(st); }
+        }
+
+        private void DrawClockPill(Graphics g, Rectangle rect, string text, Color accent, bool filled, bool pressed)
+        {
+            var rr = rect;
+            if (pressed) rr.Inflate(-1, -1);
+            Color fill = filled ? accent : Color.FromArgb(pressed ? 64 : 30, accent);
+            using (var b = new SolidBrush(fill)) DrawRound(g, b, rr, Math.Min(17, rr.Height / 2));
+            if (!filled)
+            {
+                using (var pen = new Pen(Color.FromArgb(pressed ? 140 : 82, accent), 1f))
+                    DrawRound(g, pen, rr, Math.Min(17, rr.Height / 2));
+            }
+            Color tc = filled ? Color.FromArgb(28, 22, 14) : Color.FromArgb(238, 242, 248);
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                Txt(g, text, _fNormal, tc, rr, sf);
+        }
+
+        private static void DrawClockCircleGlyph(Graphics g, RectangleF box, int kind, Color c)
+        {
+            // kind: 0=暂停(双竖条) 1=播放三角 2=重置(环形箭头)
+            float cx = box.X + box.Width / 2f, cy = box.Y + box.Height / 2f;
+            float s = Math.Min(box.Width, box.Height);
+            var st = g.Save();
+            try
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                if (kind == 0)
+                {
+                    float w = Math.Max(2.4f, s * 0.16f), h = s * 0.46f;
+                    float gap = s * 0.18f;
+                    using (var b = new SolidBrush(c))
+                    {
+                        using (var p = IslandGlyphs.RRect(new RectangleF(cx - gap - w, cy - h / 2f, w, h), w / 2f))
+                            g.FillPath(b, p);
+                        using (var p = IslandGlyphs.RRect(new RectangleF(cx + gap, cy - h / 2f, w, h), w / 2f))
+                            g.FillPath(b, p);
+                    }
+                }
+                else if (kind == 1)
+                {
+                    float r = s * 0.25f;
+                    using (var b = new SolidBrush(c))
+                    using (var path = new GraphicsPath())
+                    {
+                        path.AddPolygon(new[]
+                        {
+                            new PointF(cx - r * 0.72f, cy - r),
+                            new PointF(cx + r * 1.05f, cy),
+                            new PointF(cx - r * 0.72f, cy + r)
+                        });
+                        g.FillPath(b, path);
+                    }
+                }
+                else
+                {
+                    float r = s * 0.25f;
+                    using (var pen = new Pen(c, Math.Max(1.8f, s * 0.105f)))
+                    {
+                        pen.StartCap = LineCap.Round;
+                        pen.EndCap = LineCap.Round;
+                        g.DrawArc(pen, cx - r, cy - r, r * 2, r * 2, -55, 285);
+                        // 箭头
+                        double a = (-55) * Math.PI / 180.0;
+                        float ax = cx + r * (float)Math.Cos(a);
+                        float ay = cy + r * (float)Math.Sin(a);
+                        g.FillPolygon(new SolidBrush(c), new[]
+                        {
+                            new PointF(ax - r * 0.18f, ay - r * 0.52f),
+                            new PointF(ax + r * 0.52f, ay - r * 0.10f),
+                            new PointF(ax - r * 0.25f, ay + r * 0.22f)
+                        });
+                    }
+                }
+            }
+            finally { g.Restore(st); }
+        }
+
+        private void DrawClock(Graphics g, Rectangle r)
+        {
+            _clockMainRect = Rectangle.Empty;
+            _clockSubRect = Rectangle.Empty;
+            var s = _winClock;
+            long nowFt = ClockHub.NowFileTimeMs;
+            var rt = s != null ? s.RingingTimer : null;
+            var ra = s != null ? s.RingingAlarm : null;
+            var t = s != null ? s.PrimaryTimer(nowFt) : null;
+            ClockAlarmItem nextA = null;
+            DateTime nextAt = s != null ? s.NextAlarmAt(DateTime.Now, out nextA) : DateTime.MaxValue;
+            bool ringing = rt != null || ra != null;
+            var accent = ringing ? Color.FromArgb(255, 132, 96) : CardAccent(Kind.Clock);
+            var c1 = Color.FromArgb(244, 246, 252);
+            var c2 = Color.FromArgb(172, 178, 190);
+            long tick = Environment.TickCount64;
+            float pulse = ringing ? (float)(0.5 + 0.5 * Math.Sin((tick % 850) / 850.0 * Math.PI * 2)) : 0f;
+
+            // 左侧圆环：计时器按剩余比例收缩；闹钟/响铃状态用完整或呼吸光环
+            float cx = 48f, cy = 56f, ringR = 27f, ringW = 5f;
+            if (ringing)
+            {
+                float er = ringR + 4f + pulse * 3.2f;
+                using (var eb = new SolidBrush(Color.FromArgb((int)(18 + pulse * 36), accent)))
+                    g.FillEllipse(eb, cx - er, cy - er, er * 2, er * 2);
+            }
+            using (var track = new Pen(Color.FromArgb(34, 255, 255, 255), ringW))
+                g.DrawEllipse(track, cx - ringR, cy - ringR, ringR * 2, ringR * 2);
+
+            float progress = -1f;
+            if (rt != null) progress = 0f;
+            else if (t != null && t.InitialMs > 0)
+                progress = (float)Math.Max(0, Math.Min(1, t.RemainingMs(nowFt) / (double)t.InitialMs));
+            if (progress >= 0f)
+            {
+                if (progress > 0.001f)
+                {
+                    using (var ap = new Pen(t != null && t.IsPaused ? Color.FromArgb(170, accent) : accent, ringW))
+                    {
+                        ap.StartCap = LineCap.Round;
+                        ap.EndCap = LineCap.Round;
+                        g.DrawArc(ap, cx - ringR, cy - ringR, ringR * 2, ringR * 2, -90f, 360f * progress);
+                        if (t != null && t.IsRunning && progress > 0.03f)
+                        {
+                            double ang = (-90.0 + 360.0 * progress) * Math.PI / 180.0;
+                            float dx = cx + ringR * (float)Math.Cos(ang);
+                            float dy = cy + ringR * (float)Math.Sin(ang);
+                            float dr = 3.6f + (float)(0.7 * Math.Sin(tick / 260.0));
+                            using (var dot = new SolidBrush(Color.FromArgb(250, 255, 255, 255)))
+                                g.FillEllipse(dot, dx - dr, dy - dr, dr * 2, dr * 2);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                // 闹钟态：完整暖色环 + 轻微流动亮点，像 ColorOS 的待响铃流体云
+                using (var ap = new Pen(Color.FromArgb(ringing ? 255 : 150, accent), ringW))
+                {
+                    ap.StartCap = LineCap.Round;
+                    ap.EndCap = LineCap.Round;
+                    g.DrawArc(ap, cx - ringR, cy - ringR, ringR * 2, ringR * 2, -90f, 360f);
+                }
+            }
+            bool glyphAlarm = ra != null || (rt == null && t == null);
+            DrawClockGlyph(g, new RectangleF(cx - 12.5f, cy - 12.5f, 25f, 25f), glyphAlarm, ringing ? accent : Color.FromArgb(245, accent));
+
+            int W = r.Width, H = r.Height;
+            if (rt != null)
+            {
+                Txt(g, "计时器 · 时间到", _fSmall, accent, new Rectangle(90, 8, W - 108, 16));
+                Txt(g, "00:00", _fClockBig, Color.FromArgb((int)(210 + pulse * 45), accent), new Rectangle(88, 22, 150, 46));
+                Txt(g, (string.IsNullOrWhiteSpace(rt.Name) ? "计时器" : rt.Name) + " · 正在响铃", _fSmall, c2,
+                    new Rectangle(92, 70, W - 108, 18));
+                _clockMainRect = new Rectangle(W - 104, 40, 88, 34);
+                DrawClockPill(g, _clockMainRect, "关闭响铃", accent, true, _clockMainPressed);
+                var bar = new Rectangle(92, H - 10, W - 108, 3);
+                using (var b = new SolidBrush(Color.FromArgb((int)(50 + pulse * 70), accent))) DrawRound(g, b, bar, 2);
+            }
+            else if (ra != null)
+            {
+                // ui216：响铃闹钟改右列双按钮，大号时间只占左列，避免与「稍后 / 关闭」重叠
+                string nm = string.IsNullOrWhiteSpace(ra.Name) ? "闹钟" : ra.Name;
+                Txt(g, "闹钟 · 响铃中 · " + nm, _fSmall, accent, new Rectangle(90, 4, W - 108, 15));
+                TxtNum(g, string.Format("{0:00}:{1:00}", ra.Hour, ra.Minute), _fClockBig,
+                    Color.FromArgb((int)(210 + pulse * 45), accent), new Rectangle(88, 21, 118, 48));
+                Txt(g, "时间到了", _fSmall, c2, new Rectangle(92, 72, W - 204, 18));
+                _clockSubRect = new Rectangle(W - 108, 24, 92, 30);
+                _clockMainRect = new Rectangle(W - 108, 60, 92, 30);
+                DrawClockPill(g, _clockSubRect, "稍后 " + Math.Max(1, ra.SnoozeInterval) + "分", accent, false, _clockSubPressed);
+                DrawClockPill(g, _clockMainRect, "关闭", accent, true, _clockMainPressed);
+            }
+            else if (t != null)
+            {
+                bool paused = !t.IsRunning;
+                string nm = string.IsNullOrWhiteSpace(t.Name) ? "计时器" : t.Name;
+                Txt(g, "计时器 · " + nm + (paused ? " · 已暂停" : " · 进行中"), _fSmall,
+                    paused ? c2 : accent, new Rectangle(90, 8, W - 108, 16));
+                long rem = t.RemainingMs(nowFt);
+                string digits = ClockHub.FormatRemaining(rem, t.IsRunning);
+                TxtNum(g, digits, _fClockBig, paused ? Color.FromArgb(206, 214, 226) : c1,
+                    new Rectangle(88, 20, 168, 48));
+                string sub = paused ? "已暂停 · 剩余 " + ClockHub.FormatRemainingWords(rem, false)
+                    : "剩余 " + ClockHub.FormatRemainingWords(rem, true);
+                Txt(g, sub, _fSmall, c2, new Rectangle(92, 70, W - 108, 18));
+
+                _clockMainRect = new Rectangle(W - 98, 34, 40, 40);
+                _clockSubRect = new Rectangle(W - 50, 37, 34, 34);
+                // 暂停/继续主按钮
+                float mr = _clockMainPressed ? 0.92f : 1f;
+                int mw = (int)Math.Round(_clockMainRect.Width * mr);
+                var mainR = new Rectangle(_clockMainRect.X + (_clockMainRect.Width - mw) / 2,
+                    _clockMainRect.Y + (_clockMainRect.Height - mw) / 2 + (_clockMainPressed ? 1 : 0), mw, mw);
+                Color mfill = paused ? accent : Color.FromArgb(242, 246, 252);
+                using (var b = new SolidBrush(mfill)) g.FillEllipse(b, mainR);
+                if (paused)
+                    DrawClockCircleGlyph(g, new RectangleF(mainR.X + 11, mainR.Y + 10, 18, 20), 1, Color.FromArgb(30, 24, 14));
+                else
+                    DrawClockCircleGlyph(g, new RectangleF(mainR.X + 9, mainR.Y + 10, 22, 20), 0, Color.FromArgb(24, 26, 34));
+                // 重置幽灵按钮
+                using (var b = new SolidBrush(Color.FromArgb(_clockSubPressed ? 58 : 26, 255, 255, 255)))
+                    g.FillEllipse(b, _clockSubRect);
+                using (var pen = new Pen(Color.FromArgb(74, 255, 255, 255), 1f))
+                    g.DrawEllipse(pen, _clockSubRect.X + 0.5f, _clockSubRect.Y + 0.5f, _clockSubRect.Width - 1, _clockSubRect.Height - 1);
+                DrawClockCircleGlyph(g, new RectangleF(_clockSubRect.X + 8, _clockSubRect.Y + 8, 18, 18), 2, Color.FromArgb(232, c2));
+
+                var bar = new Rectangle(92, H - 11, Math.Max(40, W - 108), 4);
+                using (var b = new SolidBrush(Color.FromArgb(40, 255, 255, 255))) DrawRound(g, b, bar, 2);
+                float pr = t.InitialMs > 0 ? (float)Math.Max(0, Math.Min(1, rem / (double)t.InitialMs)) : 0f;
+                if (pr > 0.002f)
+                {
+                    int fw = Math.Max(3, (int)Math.Round(bar.Width * pr));
+                    using (var b = new SolidBrush(paused ? Color.FromArgb(150, accent) : accent))
+                        DrawRound(g, b, new Rectangle(bar.X, bar.Y, Math.Min(bar.Width, fw), bar.Height), 2);
+                }
+            }
+            else if (nextA != null)
+            {
+                string nm = string.IsNullOrWhiteSpace(nextA.Name) ? "已开启" : nextA.Name;
+                Txt(g, "闹钟 · " + nm, _fSmall, accent, new Rectangle(90, 8, W - 108, 16));
+                TxtNum(g, string.Format("{0:00}:{1:00}", nextA.Hour, nextA.Minute), _fClockBig, c1,
+                    new Rectangle(88, 20, 150, 48));
+                string full = ClockHub.AlarmLabel(nextA, DateTime.Now);
+                int sp = full.IndexOf(' ');
+                string day = sp > 0 ? full.Substring(sp + 1).Trim() : "";
+                Txt(g, "下一个闹钟 · " + day, _fSmall, c2, new Rectangle(92, 70, W - 108, 18));
+                _clockMainRect = new Rectangle(W - 100, 40, 84, 32);
+                DrawClockPill(g, _clockMainRect, "关闭闹钟", accent, false, _clockMainPressed);
+            }
+            else
+            {
+                Txt(g, "时钟", _fSmall, accent, new Rectangle(90, 8, W - 108, 16));
+                Txt(g, "暂无活动计时器", _fBold, c1, new Rectangle(90, 30, W - 106, 22));
+                Txt(g, "Windows 时钟的闹钟与计时器会显示在这里", _fSmall, c2,
+                    new Rectangle(90, 56, W - 106, 18));
+            }
+        }
+
+        private void HandleClockButton(bool main)
+        {
+            long now = Environment.TickCount64;
+            if (now - _clockActionAt < 450) return;
+            _clockActionAt = now;
+            var s = _winClock;
+            if (s == null) return;
+            long nowFt = ClockHub.NowFileTimeMs;
+            var rt = s.RingingTimer;
+            var ra = s.RingingAlarm;
+            if (rt != null)
+            {
+                if (main) ClockHub.DismissTimer(rt);
+                return;
+            }
+            if (ra != null)
+            {
+                if (main) ClockHub.DismissAlarm(ra);
+                else ClockHub.SnoozeAlarm(ra);
+                return;
+            }
+            var t = s.PrimaryTimer(nowFt);
+            if (t != null)
+            {
+                if (main) ClockHub.ToggleTimer(t);
+                else ClockHub.ResetTimer(t);
+                return;
+            }
+            ClockAlarmItem a;
+            s.NextAlarmAt(DateTime.Now, out a);
+            if (a != null && main) ClockHub.ToggleAlarm(a);
+        }
+
         private void DrawClean(Graphics g, Rectangle r)
         {
             bool done = _clean != null && _clean.Done;
@@ -10911,8 +13461,8 @@ private void DrawNotify(Graphics g, Rectangle r)
         }
 
         /// <summary>
-        /// ui179 专辑块图标：播放中=四根圆头均衡器柱（真实频谱优先，无频谱时低幅呼吸），
-        /// 暂停=干净的双音符；不再画成几个白色小点。
+        /// ui208 专辑块图标：播放中=3 根真实频谱律动柱（与紧凑胶囊右侧同一套算法），
+        /// 暂停=干净的双音符；不再合成 sin 呼吸波冒充满声音跳动。
         /// </summary>
         private void DrawAlbumGlyph(Graphics g, Rectangle r, Color accent, bool playing)
         {
@@ -10922,29 +13472,7 @@ private void DrawNotify(Graphics g, Rectangle r)
                     Color.FromArgb(236, accent));
                 return;
             }
-            float[] lv = new float[4];
-            float[] bands = _bands;
-            bool live = bands != null && bands.Length > 0;
-            float peak = 0;
-            if (live) foreach (var x in bands) peak = Math.Max(peak, x);
-            live = live && peak > 0.05f;
-            if (live)
-            {
-                for (int i = 0; i < 4; i++)
-                {
-                    int a0 = i * bands.Length / 4, a1 = (i + 1) * bands.Length / 4;
-                    float mx = 0;
-                    for (int j = a0; j < a1 && j < bands.Length; j++) mx = Math.Max(mx, bands[j]);
-                    lv[i] = Math.Max(0.18f, Math.Min(1f, mx));
-                }
-            }
-            else
-            {
-                double t = (Environment.TickCount64 % 1150) / 1150.0;
-                for (int i = 0; i < 4; i++)
-                    lv[i] = (float)(0.54 + 0.30 * Math.Sin(t * Math.PI * 2 + i * 1.05));
-            }
-            IslandGlyphs.Eq(g, new RectangleF(r.X + 1, r.Y, r.Width - 2, r.Height), Color.FromArgb(246, accent), lv);
+            DrawMiniEq(g, r, Color.FromArgb(246, accent));
         }
 
         private void DrawBars(Graphics g, Rectangle r, float[] bands, Color c)
@@ -10952,30 +13480,31 @@ private void DrawNotify(Graphics g, Rectangle r)
             if (bands == null || bands.Length == 0) return;
             float peak = 0;
             foreach (var x in bands) peak = Math.Max(peak, x);
-            // 静音/没有回环数据时不要画一排 2px 小柱，那会被看成一条虚线“假频谱”。
-            if (peak <= 0.012f) return;
+            // 整排真静音（AudioHub 已把全部段归零）才隐藏；只要有声音，28 根就连续铺满，
+            // 弱段画低亮度的矮柱/底点，不再跳过导致中间大片空洞、只剩孤零零几根。
+            if (peak <= 0.020f) return;
             int n = bands.Length;                       // 28 段
             float gap = Math.Max(0.9f, r.Width * 0.010f);
             float bw = Math.Max(1.8f, (r.Width - (n - 1) * gap) / n);
-            // 0.6Hz 呼吸：柱底固定、柱顶上下浮 1px，静止画面也有“活着”的感觉。
-            double breath = Math.Sin((Environment.TickCount64 % 1667) / 1667.0 * Math.PI * 2);
-            int lift = breath >= 0 ? 1 : 0;
             using (var b = new SolidBrush(Color.FromArgb(232, c)))
+            using (var dim = new SolidBrush(Color.FromArgb(104, c)))
             using (var hi = new SolidBrush(Color.FromArgb(150, 255, 255, 255)))
             {
                 for (int i = 0; i < n; i++)
                 {
                     float v = Math.Max(0f, Math.Min(1f, bands[i]));
-                    // 没有能量的频段直接跳过。以前统一画 2px 最低柱，28 个圆点
-                    // 连起来像一条虚线，反而让人以为频谱是假的。
-                    if (v < 0.02f) continue;
-                    int h = Math.Max(2, (int)Math.Round(r.Height * v)) + (v > 0.06f ? lift : 0);
-                    if (h > r.Height + 1) h = r.Height + 1;
+                    int h = (int)Math.Round(r.Height * (0.06f + 0.94f * v));
+                    if (h < 2) h = 2;
+                    if (h > r.Height) h = r.Height;
                     var bar = new Rectangle((int)Math.Round(r.X + i * (bw + gap)),
                         r.Bottom - h, Math.Max(2, (int)Math.Round(bw)), h);
-                    DrawRound(g, b, bar, Math.Max(1, (int)Math.Round(bw / 2f)));
-                    // 柱顶一条 1px 冷白高光：频谱不再是一排“实心色块”，有玻璃感。
-                    if (v > 0.10f) g.FillRectangle(hi, bar.X, bar.Y, bar.Width, 1);
+                    DrawRound(g, dim, bar, Math.Max(1, (int)Math.Round(bw / 2f)));
+                    // 活跃段叠一层正常亮度（弱段保留低亮度底柱，整排连续不断档）。
+                    if (v >= 0.12f)
+                    {
+                        DrawRound(g, b, bar, Math.Max(1, (int)Math.Round(bw / 2f)));
+                        if (v > 0.22f) g.FillRectangle(hi, bar.X, bar.Y, bar.Width, 1);
+                    }
                 }
             }
         }
@@ -11415,8 +13944,9 @@ private void DrawNotify(Graphics g, Rectangle r)
             // 会让清空按钮/底注在中间帧被壳边裁掉半截。
             var vr = VisualRect();
             float sc = _uiScale > 0.01f ? _uiScale : 1f;
-            int visW = (int)(vr.Width / sc);
-            int visH = (int)(vr.Height / sc);
+            // ui209：双独立卡离屏渲染时，可见范围是这张 Portal 卡自己的尺寸，不是整组高度。
+            int visW = _detachCardW > 0 ? _detachCardW : (int)(vr.Width / sc);
+            int visH = _detachCardH > 0 ? _detachCardH : (int)(vr.Height / sc);
             if (visH < 46) visH = 46;
             _portalClearRect = Rectangle.Empty;
             if (visW >= 250)

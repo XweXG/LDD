@@ -130,83 +130,140 @@ namespace LDD
             return null;
         }
 
+        // ui219：进程名改为“精确相等或边界前缀”，不再用 Contains 撞到无关进程（如 spark/poe/cherry 子串）。
+        // 顺序保持：启境版在 DeepSeek 之前。
+        private static readonly KeyValuePair<string, string[]>[] _procs = new[]
+        {
+            P("DeepSeek 启境版", "dsh", "deepseekharness"),
+            P("DeepSeek", "deepseek"),
+            P("ChatGPT", "chatgpt", "openai"),
+            P("豆包", "doubao"),
+            P("Kimi", "kimi", "moonshot"),
+            P("通义千问", "qwen", "qianwen", "tongyi"),
+            P("腾讯元宝", "yuanbao"),
+            P("文心一言", "wenxin", "ernie", "yiyan"),
+            P("讯飞星火", "xinghuo", "sparkdesk"),
+            P("智谱清言", "zhipu", "chatglm", "qingyan"),
+            P("扣子", "coze"),
+            P("Claude", "claude", "anthropic"),
+            P("Gemini", "gemini"),
+            P("Grok", "grok"),
+            P("Copilot", "copilot"),
+            P("Perplexity", "perplexity"),
+            P("Mistral", "mistral", "lechat"),
+            P("Poe", "poe"),
+            P("Monica", "monica"),
+            P("Sider", "sider"),
+            P("Cursor", "cursor"),
+            P("Windsurf", "windsurf"),
+            P("Cherry Studio", "cherrystudio", "cherry studio", "cherry"),
+            P("Chatbox", "chatbox"),
+            P("LM Studio", "lmstudio", "lm studio", "lms"),
+            P("Ollama", "ollama")
+        };
+
+        // 浏览器/WebView/Electron 只能凭“标题确实像该 AI 产品页”识别。
+        private static readonly KeyValuePair<string, string[]>[] _titleKeys = new[]
+        {
+            P("DeepSeek 启境版", "deepseek 启境", "dsh"),
+            P("DeepSeek", "deepseek"),
+            P("ChatGPT", "chatgpt", "openai"),
+            P("豆包", "豆包", "doubao"),
+            P("Kimi", "kimi", "moonshot"),
+            P("通义千问", "通义", "千问", "qwen"),
+            P("腾讯元宝", "元宝", "yuanbao"),
+            P("文心一言", "文心", "yiyan"),
+            P("讯飞星火", "星火", "讯飞星火"),
+            P("智谱清言", "智谱", "清言", "chatglm"),
+            P("扣子", "扣子", "coze"),
+            P("Claude", "claude"),
+            P("Gemini", "gemini"),
+            P("Grok", "grok"),
+            P("Copilot", "copilot"),
+            P("Perplexity", "perplexity"),
+            P("Mistral", "mistral", "le chat"),
+            P("Poe", "poe"),
+            P("Monica", "monica"),
+            P("Sider", "sider"),
+            P("Cursor", "cursor"),
+            P("Windsurf", "windsurf"),
+            P("Cherry Studio", "cherry studio"),
+            P("Chatbox", "chatbox"),
+            P("LM Studio", "lm studio"),
+            P("Ollama", "ollama")
+        };
+
+        private static KeyValuePair<string, string[]> P(string app, params string[] keys)
+        {
+            return new KeyValuePair<string, string[]>(app, keys);
+        }
+
+        private static bool ProcIs(string proc, string key)
+        {
+            if (proc == key) return true;
+            if (key.Length <= 3)
+                return proc.StartsWith(key + "-", StringComparison.Ordinal) || proc.StartsWith(key + ".", StringComparison.Ordinal) || proc.StartsWith(key + "_", StringComparison.Ordinal);
+            return proc.StartsWith(key, StringComparison.Ordinal);
+        }
+
+        private static readonly string[] _titleReject = { "如何", "怎么", "怎样", "为什么", "为何", "是什么", "什么意思", "教程", "使用", "技巧", "指南", "评价", "测评", "对比", "哪个", "排行", "下载", "破解", "安装", "百科", "知乎", "贴吧", "博客", "新闻", "资讯", "推荐", "登录", "入口", "官网", "csdn", "bilibili", "抖音", "小红书" };
+
+        private static bool TitleLooksLike(string rawTitle, string key)
+        {
+            if (string.IsNullOrEmpty(rawTitle) || string.IsNullOrEmpty(key)) return false;
+            string raw = rawTitle.ToLowerInvariant();
+            string k = key.ToLowerInvariant();
+            for (int i = 0; i < _titleReject.Length; i++)
+                if (raw.IndexOf(_titleReject[i], StringComparison.Ordinal) >= 0) return false;
+            string[] parts = raw.Split(new[] { " - ", " | ", " — ", " – ", " · ", " _ ", "｜" }, StringSplitOptions.RemoveEmptyEntries);
+            int max = Math.Min(parts.Length, 3);
+            for (int i = 0; i < max; i++)
+            {
+                string seg = parts[i].Trim();
+                if (seg.Length == 0) continue;
+                if (seg == k) return true;
+                int idx = seg.IndexOf(k, StringComparison.Ordinal);
+                if (idx < 0) continue;
+                if (idx == 0)
+                {
+                    int rem = seg.Length - k.Length;
+                    if (rem == 0) return true;
+                    char next = seg[k.Length];
+                    if (next == '.' || next == '·' || next == ':' || next == '：') return true;
+                    if (rem <= 3) return true;
+                    continue;
+                }
+                if (idx <= 8 && seg.Length - idx <= k.Length + 2) return true;
+            }
+            return false;
+        }
+
         private static string Resolve(string proc, string title)
         {
             string p = (proc ?? "").ToLowerInvariant();
-            string t = (title ?? "").ToLowerInvariant();
+            string t = (title ?? "").Trim();
+            if (p.Length == 0) return null;
 
-            if (p.Contains("doubao") || p.Contains("豆包")) return "豆包";
-            if (p.Contains("deepseek") || p.Contains("dsh"))
+            for (int i = 0; i < _procs.Length; i++)
             {
-                if (p.Contains("dsh") || p.Contains("harness") || p.Contains("启境")) return "DeepSeek 启境版";
-                return "DeepSeek";
-            }
-            if (p.Contains("chatgpt") || p.Contains("openai")) return "ChatGPT";
-            if (p.Contains("kimi") || p.Contains("moonshot")) return "Kimi";
-            if (p.Contains("claude") || p.Contains("anthropic")) return "Claude";
-            if (p.Contains("gemini")) return "Gemini";
-            if (p.Contains("copilot")) return "Copilot";
-            if (p.Contains("perplexity")) return "Perplexity";
-            if (p.Contains("grok")) return "Grok";
-            if (p.Contains("mistral") || p.Contains("lechat") || p.Contains("le chat")) return "Mistral";
-            if (p.Contains("poe")) return "Poe";
-            if (p.Contains("monica")) return "Monica";
-            if (p.Contains("sider")) return "Sider";
-            if (p.Contains("windsurf")) return "Windsurf";
-            if (p.Contains("qwen") || p.Contains("qianwen") || p.Contains("tongyi")) return "通义千问";
-            if (p.Contains("yuanbao")) return "腾讯元宝";
-            if (p.Contains("wenxin") || p.Contains("ernie")) return "文心一言";
-            if (p.Contains("spark") || p.Contains("xinghuo")) return "讯飞星火";
-            if (p.Contains("zhipu") || p.Contains("chatglm")) return "智谱清言";
-            if (p.Contains("coze")) return "扣子";
-            if (p.Contains("cherry")) return "Cherry Studio";
-            if (p.Contains("chatbox")) return "Chatbox";
-            if (p.Contains("lmstudio") || p.Contains("lm studio")) return "LM Studio";
-            if (p.Contains("ollama")) return "Ollama";
-            if (p.Contains("cursor")) return "Cursor";
-
-            // 浏览器里的 AI 标签页：只有标题明确命中才问候，避免每个网页都弹。
-            if (_browsers.Contains(p) && !string.IsNullOrEmpty(t))
-            {
-                string byTitle = ResolveTitle(t);
-                if (!string.IsNullOrEmpty(byTitle)) return byTitle;
+                string[] keys = _procs[i].Value;
+                for (int k = 0; k < keys.Length; k++)
+                    if (ProcIs(p, keys[k])) return _procs[i].Key;
             }
 
-            // WebView / Electron 壳的进程名往往不是 AI 本身，但标题会带上 AI 名字。
-            // 只对这类通用宿主放宽标题识别，避免把普通编辑器的文档标题误判为 AI。
-            if ((p.Contains("webview") || p.Contains("electron") || p.Contains("applicationframehost"))
-                && !string.IsNullOrEmpty(t))
+            // 浏览器里的 AI 标签页 / WebView、Electron 通用宿主：标题必须真的像该 AI 产品页，
+            // “如何评价 ChatGPT - 知乎”这类文章页不再误判成正在使用 AI。
+            bool host = _browsers.Contains(p) || p.Contains("webview") || p.Contains("electron") || p.Contains("applicationframehost");
+            if (host && t.Length > 0)
             {
-                string byTitle = ResolveTitle(t);
-                if (!string.IsNullOrEmpty(byTitle)) return byTitle;
+                string tl = t.ToLowerInvariant();
+                for (int i = 0; i < _titleKeys.Length; i++)
+                {
+                    string[] keys = _titleKeys[i].Value;
+                    for (int k = 0; k < keys.Length; k++)
+                        if (TitleLooksLike(tl, keys[k])) return _titleKeys[i].Key;
+                }
             }
-            return null;
-        }
-
-        private static string ResolveTitle(string t)
-        {
-            if (string.IsNullOrEmpty(t)) return null;
-            if (t.Contains("deepseek")) return "DeepSeek";
-            if (t.Contains("chatgpt") || t.Contains("openai")) return "ChatGPT";
-            if (t.Contains("豆包") || t.Contains("doubao")) return "豆包";
-            if (t.Contains("kimi") || t.Contains("moonshot")) return "Kimi";
-            if (t.Contains("claude")) return "Claude";
-            if (t.Contains("gemini")) return "Gemini";
-            if (t.Contains("grok")) return "Grok";
-            if (t.Contains("mistral")) return "Mistral";
-            if (t.Contains("poe")) return "Poe";
-            if (t.Contains("monica")) return "Monica";
-            if (t.Contains("通义") || t.Contains("千问")) return "通义千问";
-            if (t.Contains("元宝")) return "腾讯元宝";
-            if (t.Contains("文心")) return "文心一言";
-            if (t.Contains("星火")) return "讯飞星火";
-            if (t.Contains("智谱") || t.Contains("清言")) return "智谱清言";
-            if (t.Contains("扣子") || t.Contains("coze")) return "扣子";
-            if (t.Contains("cherry studio")) return "Cherry Studio";
-            if (t.Contains("chatbox")) return "Chatbox";
-            if (t.Contains("lm studio")) return "LM Studio";
-            if (t.Contains("ollama")) return "Ollama";
-            if (t.Contains("cursor")) return "Cursor";
             return null;
         }
 

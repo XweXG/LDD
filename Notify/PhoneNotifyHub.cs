@@ -23,7 +23,10 @@ namespace LDD
         private static System.Threading.Timer _procPoll;
         private static bool _running;
         private static long _lastPoll;
-        private static readonly HashSet<uint> _seen = new HashSet<uint>();
+        private static long _lastPollErrLog;
+        // 通知中心同时承载手机互联、微信/QQ 与系统 Toast。旧版按 uint ID 记 _seen，
+        // 通知被原地更新或 ID 复用时可能漏报；现在用“ID + 创建时间 + 文本指纹”做签名。
+        private static readonly HashSet<string> _seen = new HashSet<string>();
         private static readonly object _gate = new object();
         private static readonly HashSet<int> _phonePids = new HashSet<int>();
         private static readonly Dictionary<int, string> _procTitles = new Dictionary<int, string>();
@@ -35,8 +38,13 @@ namespace LDD
         private static readonly Dictionary<string, long> _bridgeLastScan = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         private static int _lastTotal = -1;
         private static int _lastPhoneCount;
+        private static int _lastDesktopCount;
+        private static int _lastSupportedCount;
         private static long _lastPhoneNotifyTick;
         private static string _lastPhoneNotifySummary = "";
+        private static string _lastDesktopNotifySummary = "";
+        private static string _lastIgnoreSummary = "";
+        private static int _pollCount, _unknownPollCount;
 
         private delegate bool EnumChildProc(IntPtr hWnd, IntPtr lParam);
         [DllImport("user32.dll")]
@@ -89,7 +97,7 @@ namespace LDD
 
         public static void Start()
         {
-            Mods.Register("phonelink", "手机互联通知");
+            Mods.Register("phonelink", "通知中心（手机 / 微信 / QQ / 系统）");
             if (!CFG.C.NotifyOn)
             {
                 Mods.Set("phonelink", MState.Disabled, "通知总开关已关闭");
@@ -103,31 +111,43 @@ namespace LDD
                 if (access != UserNotificationListenerAccessStatus.Allowed)
                 {
                     Mods.Set("phonelink", MState.Disabled, "系统未授权读取通知：" + access);
-                    Log.W("手机互联通知未授权：" + access);
+                    Log.W("通知中心未授权：" + access);
                     return;
                 }
 
                 _listener = listener;
                 var existing = listener.GetNotificationsAsync(NotificationKinds.Toast)
                     .AsTask().GetAwaiter().GetResult();
-                int phoneCount = 0;
+                int phoneCount = 0, desktopCount = 0, supported = 0;
                 foreach (var n in existing)
                 {
-                    lock (_gate) _seen.Add(n.Id);
-                    if (IsBridgeNotification(n)) phoneCount++;
+                    var d = Parse(n);
+                    if (d == null) continue;
+                    // 启动前已存在且来源未解析的 Toast 不写入 _seen，留给首轮 Poll 在 AppInfo 解析后再捕获。
+                    if (d.App == null && !d.Bridge) continue;
+                    lock (_gate) _seen.Add(d.Sig);
+                    if (d.Bridge) phoneCount++;
+                    else if (d.App != null)
+                    {
+                        supported++;
+                        if (d.Reason == null) desktopCount++;
+                    }
                 }
 
                 _running = true;
-                _poll = new System.Threading.Timer(_ => Poll(), null, 350, 500);
+                // ui203：手机/桌面主要靠通知中心轮询，500ms 间隔 + 250ms 最小间隔会漏掉极短命通知；
+                // 收紧到 250ms（最小 150ms）后，通知仍在中心但轮询尚未命中的窗口缩短一半。
+                _poll = new System.Threading.Timer(_ => Poll(), null, 120, 250);
                 MarkPhoneProcesses();
                 _procPoll = new System.Threading.Timer(_ => PollProcesses(), null, 1500, 2000);
                 Mods.Set("phonelink", MState.Ready);
-                Log.I("手机互联通知已启动：已有 " + phoneCount + "/" + (existing?.Count ?? 0) + " 条手机通知");
+                Log.I("通知中心 Toast 监听已启动：已有 " + (existing?.Count ?? 0) + " 条（手机 " + phoneCount
+                    + " / 桌面可显示 " + desktopCount + " / 支持来源 " + supported + "）");
             }
             catch (Exception ex)
             {
                 Mods.Set("phonelink", MState.Disabled, "读取通知中心失败：" + ex.Message);
-                Log.W("手机互联通知启动失败：" + ex.Message);
+                Log.W("通知中心 Toast 启动失败：" + ex.Message);
             }
         }
 
@@ -144,6 +164,7 @@ namespace LDD
         internal static bool IsReady => _running;
 
         // 供 IPC 验证：把当前通知中心里最新一条手机互联通知重新推到岛上。
+        // 桌面 Toast（微信/QQ/系统）不从这里回放，避免“测试=手机消息”的语义混乱。
         public static bool ReplayLatest()
         {
             try
@@ -152,11 +173,12 @@ namespace LDD
                 var list = l.GetNotificationsAsync(NotificationKinds.Toast).AsTask().GetAwaiter().GetResult();
                 for (int i = list.Count - 1; i >= 0; i--)
                 {
-                    if (!IsBridgeNotification(list[i])) continue;
-                    var item = Build(list[i]);
+                    var d = Parse(list[i]);
+                    if (d == null || !d.Bridge || d.Reason != null) continue;
+                    var item = BuildBridge(d);
                     if (item != null)
                     {
-                        NotifyHub.PublishExternal(item, false);
+                        NotifyHub.PublishExternal(item, false, "phone");
                         return true;
                     }
                 }
@@ -169,51 +191,94 @@ namespace LDD
         {
             if (!_running) return;
             long now = Environment.TickCount64;
-            if (now - _lastPoll < 250) return;
+            if (now - _lastPoll < 150) return;
             _lastPoll = now;
+            Interlocked.Increment(ref _pollCount);
             try
             {
                 var l = _listener;
                 if (l == null) return;
                 var list = l.GetNotificationsAsync(NotificationKinds.Toast).AsTask().GetAwaiter().GetResult();
                 if (list == null) return;
-                int phoneNow = 0;
-                for (int i = 0; i < list.Count; i++)
-                    if (list[i] != null && IsBridgeNotification(list[i])) phoneNow++;
-                _lastTotal = list.Count;
-                _lastPhoneCount = phoneNow;
+                int phoneNow = 0, desktopNow = 0, supportedNow = 0;
+                var active = new HashSet<string>();
                 for (int i = list.Count - 1; i >= 0; i--)
                 {
                     var n = list[i];
                     if (n == null) continue;
+                    var d = Parse(n);
+                    if (d == null) continue;
+                    active.Add(d.Sig);
+                    if (d.Bridge) phoneNow++;
+                    else if (d.App != null)
+                    {
+                        supportedNow++;
+                        if (d.Reason == null) desktopNow++;
+                    }
+
+                    bool unknown = d.App == null && !d.Bridge;
                     bool unseen;
-                    lock (_gate) unseen = _seen.Add(n.Id);
+                    if (unknown)
+                    {
+                        // 来源暂未解析（例如新建 AUMID 首次 Toast）：不写入 _seen，下一轮继续尝试；
+                        // 否则 AppInfo 晚到后同一签名已被记过，整条消息会永久漏抓。
+                        unseen = true;
+                        Interlocked.Increment(ref _unknownPollCount);
+                    }
+                    else
+                    {
+                        lock (_gate) unseen = _seen.Add(d.Sig);
+                    }
                     if (!unseen) continue;
-                    if (!IsBridgeNotification(n)) continue;
-                    var item = Build(n);
-                    if (item == null) continue;
-                    _lastPhoneNotifyTick = Environment.TickCount64;
-                    _lastPhoneNotifySummary = (item.Title ?? "") + ((item.Body ?? "").Length > 0 ? " / " + item.Body : "");
-                    if (_lastPhoneNotifySummary.Length > 80) _lastPhoneNotifySummary = _lastPhoneNotifySummary.Substring(0, 80);
-                    // 通知 ID 本身已保证只处理一次；不再按文本 30 秒去重，避免同一联系人连发两条相同内容被吞。
-                    NotifyHub.PublishExternal(item, false);
+
+                    if (d.Reason != null)
+                    {
+                        _lastIgnoreSummary = Clip((d.Bridge ? "手机" : (d.App ?? d.AppName)) + " / " + d.Reason, 80);
+                        continue;
+                    }
+
+                    if (d.Bridge)
+                    {
+                        _lastBridge = d.AppName;
+                        if (d.Connect)
+                            Log.I("手机互联连接通知：" + d.App + " / " + d.Title);
+                        var item = BuildBridge(d);
+                        if (item == null) continue;
+                        _lastPhoneNotifyTick = Environment.TickCount64;
+                        _lastPhoneNotifySummary = Clip((item.Title ?? "") + ((item.Body ?? "").Length > 0 ? " / " + item.Body : ""), 80);
+                        // 通知签名已经保证只处理一次；不再按文本 30 秒去重，避免同联系人连发两条相同内容被吞。
+                        NotifyHub.PublishExternal(item, false, "phone");
+                    }
+                    else
+                    {
+                        var item = BuildDesktop(d, n);
+                        if (item == null) continue;
+                        _lastDesktopNotifySummary = Clip(item.App + ": " + item.Title
+                            + ((item.Body ?? "").Length > 0 ? " / " + item.Body : ""), 80);
+                        NotifyHub.PublishExternal(item, false, "toast");
+                    }
                 }
+                _lastTotal = list.Count;
+                _lastPhoneCount = phoneNow;
+                _lastDesktopCount = desktopNow;
+                _lastSupportedCount = supportedNow;
                 lock (_gate)
                 {
                     if (_seen.Count > 512)
                     {
-                        // 通知中心只会保留最近几十条，ID 集合不需要无限增长。
-                        var keep = new HashSet<uint>();
-                        foreach (var n in list) if (n != null) keep.Add(n.Id);
-                        _seen.IntersectWith(keep);
+                        // 通知中心只保留最近几十条；只保留当前仍在中心的签名，防止无限增长。
+                        _seen.IntersectWith(active);
                     }
                 }
             }
             catch (Exception ex)
             {
                 // 轮询失败不关掉模块，下一次继续；权限被系统临时收回时也不会刷屏。
-                if (Environment.TickCount64 - _lastPoll > 5000)
-                    Log.W("手机互联通知轮询失败：" + ex.Message);
+                if (Environment.TickCount64 - _lastPollErrLog > 15000)
+                {
+                    _lastPollErrLog = Environment.TickCount64;
+                    Log.W("通知中心 Toast 轮询失败：" + ex.Message);
+                }
             }
         }
 
@@ -415,86 +480,169 @@ namespace LDD
             return lines;
         }
 
-        private static NotifyItem Build(UserNotification n)
+        private sealed class ToastData
         {
+            public uint Id;
+            public long Ticks;
+            public DateTime Time;
+            public string AppName = "";
+            public string Aumid = "";
+            public string App;
+            public string Title = "";
+            public string Body = "";
+            public string Reason;
+            public string Key = "";
+            public string Sig = "";
+            public string Brand = "";
+            public bool Bridge;
+            public bool Connect;
+        }
+
+        private static string Clip(string s, int max)
+        {
+            s = (s ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+            return s.Length > max ? s.Substring(0, max) : s;
+        }
+
+        private static List<string> ReadToastTexts(UserNotification n)
+        {
+            var parts = new List<string>();
             try
             {
-                var app = n.AppInfo;
-                string appName = app?.DisplayInfo?.DisplayName ?? "";
-                string aumid = app?.AppUserModelId ?? "";
-                if (!IsBridgeName(appName, aumid)) return null;
-
-                string title = "", body = "";
+                var visual = n?.Notification?.Visual;
+                var bindings = new List<NotificationBinding>();
+                void TryAdd(NotificationBinding b)
+                {
+                    if (b == null) return;
+                    foreach (var old in bindings) if (ReferenceEquals(old, b)) return;
+                    bindings.Add(b);
+                }
+                try { TryAdd(visual?.GetBinding(KnownNotificationBindings.ToastGeneric)); } catch { }
                 try
                 {
-                    var visual = n.Notification?.Visual;
-                    var bindings = new List<NotificationBinding>();
-                    try
-                    {
-                        var tb = visual?.GetBinding(KnownNotificationBindings.ToastGeneric);
-                        if (tb != null) bindings.Add(tb);
-                    }
-                    catch { }
-                    if (bindings.Count == 0)
-                    {
-                        try
-                        {
-                            var all = visual?.Bindings;
-                            if (all != null) bindings.AddRange(all);
-                        }
-                        catch { }
-                    }
-                    var parts = new List<string>();
-                    foreach (var binding in bindings)
-                    {
-                        try
-                        {
-                            var texts = binding?.GetTextElements();
-                            if (texts == null) continue;
-                            for (int i = 0; i < texts.Count; i++)
-                            {
-                                string s = texts[i]?.Text;
-                                if (!string.IsNullOrWhiteSpace(s)) parts.Add(s.Trim());
-                            }
-                        }
-                        catch { }
-                        if (parts.Count > 0) break;
-                    }
-                    if (parts.Count > 0) title = parts[0];
-                    if (parts.Count > 1) body = string.Join(" ", parts.GetRange(1, parts.Count - 1));
+                    var all = visual?.Bindings;
+                    if (all != null) for (int i = 0; i < all.Count; i++) TryAdd(all[i]);
                 }
                 catch { }
-
-                _lastBridge = appName;
-                string displayApp = FriendlyBridge(appName, aumid);
-                if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(body)) return null;
-                if (title.Length > 48) title = title.Substring(0, 48);
-                if (body.Length > 220) body = body.Substring(0, 220);
-
-                bool connect = IsConnectionNotice(title + " " + body);
-                if (connect)
+                // 逐个 binding 取文本；ToastGeneric 解析为空时继续尝试其它模板（旧式 ToastImageAndText/自定义模板），
+                // 旧版只要 Generic binding 存在就直接 break，空文本 Toast 会被误判为空通知而漏抓。
+                foreach (var binding in bindings)
                 {
-                    Log.I("手机互联连接通知：" + displayApp + " / " + title);
-                    if (string.IsNullOrWhiteSpace(title)) title = "手机已连接";
+                    try
+                    {
+                        var texts = binding?.GetTextElements();
+                        if (texts == null) continue;
+                        for (int i = 0; i < texts.Count; i++)
+                        {
+                            string s = texts[i]?.Text;
+                            if (!string.IsNullOrWhiteSpace(s))
+                            {
+                                string t = s.Trim();
+                                if (!parts.Contains(t)) parts.Add(t);
+                            }
+                        }
+                    }
+                    catch { }
+                    if (parts.Count > 0) break;
                 }
-                return new NotifyItem
-                {
-                    App = displayApp,
-                    Title = title,
-                    Body = body,
-                    Hwnd = IntPtr.Zero,
-                    Time = n.CreationTime.LocalDateTime,
-                    Key = "phonelink:" + n.Id,
-                    Phone = true,
-                    PhoneConnect = connect,
-                    Brand = BrandName(appName, aumid, displayApp)
-                };
             }
-            catch (Exception ex)
+            catch { }
+            return parts;
+        }
+
+        /// <summary>解析一条通知中心 Toast：手机桥接 / 微信QQ / 系统 / 噪声来源统一在这里定性。</summary>
+        private static ToastData Parse(UserNotification n)
+        {
+            if (n == null) return null;
+            var d = new ToastData();
+            try
             {
-                Log.W("解析手机互联通知失败：" + ex.Message);
-                return null;
+                d.Id = n.Id;
+                d.Time = n.CreationTime.LocalDateTime;
+                d.Ticks = n.CreationTime.UtcTicks;
+                var app = n.AppInfo;
+                d.AppName = app?.DisplayInfo?.DisplayName ?? "";
+                d.Aumid = app?.AppUserModelId ?? "";
             }
+            catch { }
+
+            var parts = ReadToastTexts(n);
+            string rawTitle = parts.Count > 0 ? parts[0] : "";
+            string rawBody = "";
+            for (int i = 1; i < parts.Count; i++)
+            {
+                if (rawBody.Length > 0) rawBody += "\n";
+                rawBody += parts[i];
+            }
+            d.Sig = d.Id + "|" + d.Ticks + "|" + NotifyFilter.Fnv((d.AppName ?? "") + "|" + (d.Aumid ?? "") + "|" + rawTitle + "|" + rawBody).ToString("X");
+            d.Key = "toast:" + d.Id + ":" + d.Ticks;
+
+            if (IsBridgeName(d.AppName, d.Aumid))
+            {
+                d.Bridge = true;
+                d.App = FriendlyBridge(d.AppName, d.Aumid);
+                d.Brand = BrandName(d.AppName, d.Aumid, d.App);
+                d.Title = Clip(rawTitle, 48);
+                d.Body = Clip(rawBody.Replace("\n", " "), 220);
+                if (string.IsNullOrWhiteSpace(d.Title) && string.IsNullOrWhiteSpace(d.Body))
+                {
+                    d.Reason = "空通知";
+                    return d;
+                }
+                d.Connect = IsConnectionNotice(d.Title + " " + d.Body);
+                if (d.Connect && string.IsNullOrWhiteSpace(d.Title)) d.Title = "手机已连接";
+                return d;
+            }
+
+            d.App = NotifyFilter.DesktopAppName(d.AppName, d.Aumid);
+            if (d.App == null)
+            {
+                d.Reason = "未支持来源";
+                return d;
+            }
+            NotifyFilter.SplitMessage(d.App, rawTitle, rawBody, out string title, out string body);
+            d.Title = NotifyFilter.Compact(title, 48);
+            d.Body = NotifyFilter.Compact(body, 220);
+            if (string.IsNullOrWhiteSpace(d.Title))
+            {
+                d.Reason = "无有效标题";
+                return d;
+            }
+            d.Reason = NotifyFilter.NoiseReason(d.App, d.Title, d.Body);
+            return d;
+        }
+
+        private static NotifyItem BuildBridge(ToastData d)
+        {
+            if (d == null || !d.Bridge || d.Reason != null) return null;
+            return new NotifyItem
+            {
+                App = d.App,
+                Title = d.Title,
+                Body = d.Body,
+                Hwnd = IntPtr.Zero,
+                Time = d.Time,
+                Key = "phonelink:" + d.Key,
+                Phone = true,
+                PhoneConnect = d.Connect,
+                Brand = d.Brand
+            };
+        }
+
+        private static NotifyItem BuildDesktop(ToastData d, UserNotification n)
+        {
+            if (d == null || d.Bridge || d.App == null || d.Reason != null) return null;
+            return new NotifyItem
+            {
+                App = d.App,
+                Title = d.Title,
+                Body = d.Body,
+                Hwnd = IntPtr.Zero,
+                Time = d.Time,
+                Key = d.Key,
+                Phone = false,
+                Brand = ""
+            };
         }
 
         private static bool IsBridgeNotification(UserNotification n)
@@ -537,7 +685,13 @@ namespace LDD
                 }
                 catch { }
                 sb.Append(" | bridges=").Append(procs.Count == 0 ? "-" : string.Join(",", procs.ToArray()));
+                sb.Append(" | desktop=").Append(_lastDesktopCount);
+                sb.Append(" supported=").Append(_lastSupportedCount);
                 sb.Append(" | lastPhone=").Append(string.IsNullOrEmpty(_lastPhoneNotifySummary) ? "-" : _lastPhoneNotifySummary);
+                sb.Append(" | lastDesktop=").Append(string.IsNullOrEmpty(_lastDesktopNotifySummary) ? "-" : _lastDesktopNotifySummary);
+                sb.Append(" | lastIgnore=").Append(string.IsNullOrEmpty(_lastIgnoreSummary) ? "-" : _lastIgnoreSummary);
+                sb.Append(" | poll=250ms polls=").Append(Volatile.Read(ref _pollCount));
+                sb.Append(" unknown=").Append(Volatile.Read(ref _unknownPollCount));
                 return sb.ToString();
             }
             catch (Exception ex) { return "phone: err " + ex.Message; }
@@ -550,17 +704,35 @@ namespace LDD
                 var l = _listener ?? UserNotificationListener.Current;
                 var list = l.GetNotificationsAsync(NotificationKinds.Toast).AsTask().GetAwaiter().GetResult();
                 int total = list?.Count ?? 0;
+                int phoneCount = 0, desktopCount = 0, supportedCount = 0;
                 var items = new List<string>();
+                var deskItems = new List<string>();
                 for (int i = total - 1; i >= 0; i--)
                 {
                     var n = list[i];
-                    if (n == null || !IsBridgeNotification(n)) continue;
-                    if (items.Count >= 3) break;
-                    var it = Build(n);
-                    if (it == null) continue;
-                    string line = (it.App ?? "") + ": " + (it.Title ?? "") + ((it.Body ?? "").Length > 0 ? " / " + it.Body : "");
-                    if (line.Length > 80) line = line.Substring(0, 80);
-                    items.Add(line.Replace("\r", " ").Replace("\n", " "));
+                    var d = Parse(n);
+                    if (d == null) continue;
+                    if (d.Bridge)
+                    {
+                        phoneCount++;
+                        if (d.Reason != null || items.Count >= 3) continue;
+                        items.Add(Clip(d.App + ": " + d.Title + ((d.Body ?? "").Length > 0 ? " / " + d.Body : ""), 88));
+                        continue;
+                    }
+                    if (d.App == null)
+                    {
+                        // 未知来源不展开，避免把系统里无关通知全部刷出来；只在计数里省略。
+                        continue;
+                    }
+                    supportedCount++;
+                    if (d.Reason != null)
+                    {
+                        if (deskItems.Count < 8) deskItems.Add("REJECT(" + d.Reason + "): " + Clip(d.AppName, 20));
+                        continue;
+                    }
+                    desktopCount++;
+                    if (deskItems.Count < 8)
+                        deskItems.Add("OK: " + Clip(d.App + ": " + d.Title + ((d.Body ?? "").Length > 0 ? " / " + d.Body : ""), 88));
                 }
                 var wins = new List<string>();
                 try
@@ -580,8 +752,9 @@ namespace LDD
                     }
                 }
                 catch { }
-                return "phone-scan: total=" + total + " phone=" + items.Count
+                return "phone-scan: total=" + total + " phone=" + phoneCount + " desktop=" + desktopCount + " supported=" + supportedCount
                     + " | bridgeNotifs=" + (items.Count == 0 ? "-" : string.Join(" ; ", items.ToArray()))
+                    + " | desktopNotifs=" + (deskItems.Count == 0 ? "-" : string.Join(" ; ", deskItems.ToArray()))
                     + " | windows=" + (wins.Count == 0 ? "-" : string.Join(",", wins.ToArray()));
             }
             catch (Exception ex) { return "phone-scan: err " + ex.Message; }

@@ -28,6 +28,8 @@
     <!-- ui185：游戏帧率改用自建 ETW 实时会话直接监听 Microsoft-Windows-DXGI 的 Present 事件。 -->
     <PackageReference Include="Microsoft.Diagnostics.Tracing.TraceEvent" Version="3.1.16" />
     <EmbeddedResource Include="..\..\assets\PresentMon.exe" LogicalName="LDD.PresentMon.exe" />
+    <!-- ui215：Windows 时钟后台桥助手（自带 .NET 运行时单文件，包内身份调用 ms-alarmsService）。 -->
+    <EmbeddedResource Include="..\..\assets\alarmsvc.exe" LogicalName="LDD.alarmsvc.exe" />
     <!-- 图标既嵌进程序集、也随包释放一份到程序目录：单文件发布时旁边没有
          ldd.ico 也不至于回退到系统默认图标（桌面/任务栏上那个廉价的样子）。 -->
     <EmbeddedResource Include="..\..\assets\ldd.ico" LogicalName="LDD.ldd.ico" />

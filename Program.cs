@@ -65,6 +65,21 @@ namespace LDD
                 return;
             }
 
+            // 普通权限启动且开启了游戏卡片：主动请求一次管理员权限。
+            // 帧率采集（DXGI ETW / PresentMon）必须管理员令牌；如果取消 UAC 就继续普通权限运行。
+            bool noElevate = false;
+            foreach (var a in args) if (a.Equals("--no-elevate", StringComparison.OrdinalIgnoreCase)) noElevate = true;
+            if (!noElevate && CFG.C.GameWidget && !App.DetectAdmin())
+            {
+                Log.I("启动权限：普通权限且游戏卡片开启，尝试以管理员身份重启以启用帧率采集");
+                if (TryAutoElevate())
+                {
+                    try { _mutex.ReleaseMutex(); _mutex.Dispose(); } catch { }
+                    return;
+                }
+                Log.W("自动提权未完成（取消 UAC 或启动失败），继续以普通权限启动");
+            }
+
             Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -90,6 +105,34 @@ namespace LDD
             finally
             {
                 try { _mutex.ReleaseMutex(); } catch { }
+            }
+        }
+
+        private static bool TryAutoElevate()
+        {
+            try
+            {
+                string exe = Environment.ProcessPath ?? Process.GetCurrentProcess().MainModule.FileName;
+                var psi = new ProcessStartInfo(exe, "--restart")
+                {
+                    UseShellExecute = true,
+                    Verb = "runas",
+                    WorkingDirectory = Path.GetDirectoryName(exe)
+                };
+                var p = Process.Start(psi);
+                if (p == null) return false;
+                long t0 = Environment.TickCount64;
+                while (Environment.TickCount64 - t0 < 2500)
+                {
+                    Thread.Sleep(100);
+                    try { if (p.HasExited) return false; } catch { return true; }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.I("自动提权被取消或失败：" + ex.Message);
+                return false;
             }
         }
 
@@ -181,6 +224,7 @@ namespace LDD
                         Process.Start(new ProcessStartInfo(exe)
                         {
                             UseShellExecute = true,
+                            Arguments = "--no-elevate",
                             WorkingDirectory = Path.GetDirectoryName(exe)
                         });
                         Log.W("提权重启看门狗：管理员实例无响应，已清理并补启普通实例");
@@ -197,6 +241,7 @@ namespace LDD
                         Process.Start(new ProcessStartInfo(exe)
                         {
                             UseShellExecute = true,
+                            Arguments = "--no-elevate",
                             WorkingDirectory = Path.GetDirectoryName(exe)
                         });
                         Log.W("提权重启看门狗：未发现存活实例，已补启普通实例");
@@ -216,6 +261,7 @@ namespace LDD
                 Process.Start(new ProcessStartInfo(exe)
                 {
                     UseShellExecute = true,
+                    Arguments = "--no-elevate",
                     WorkingDirectory = Path.GetDirectoryName(exe)
                 });
                 Log.W("提权重启看门狗：超时兜底，已补启普通实例");

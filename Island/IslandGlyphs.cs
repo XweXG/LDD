@@ -496,5 +496,34 @@ namespace LDD
             }
             g.SmoothingMode = old;
         }
+
+        // ---------- 解压压缩包（打包盒 + 向下箭头）----------
+        public static void ArchiveBox(Graphics g, RectangleF box, Color c, float alpha = 1f)
+        {
+            if (box.Width < 2f || box.Height < 2f) return;
+            var b = new Box(box);
+            var old = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float a = Math.Max(0f, Math.Min(1f, alpha));
+            int aa = (int)(c.A * a);
+            if (aa <= 0) { g.SmoothingMode = old; return; }
+            Color col = Color.FromArgb(aa, c);
+            float w = Math.Max(1.15f, b.L(1.95f));
+            using (var pen = Stroke(col, w))
+            using (var br = new SolidBrush(col))
+            {
+                // 盒盖
+                var lid = new RectangleF(b.X(3.2f), b.Y(4.6f), b.L(17.6f), b.L(4.2f));
+                using (var lp = RRect(lid, b.L(1.4f))) g.DrawPath(pen, lp);
+                // 盒身
+                var body = new RectangleF(b.X(5.0f), b.Y(8.8f), b.L(14.0f), b.L(11.2f));
+                using (var bp = RRect(body, b.L(1.5f))) g.DrawPath(pen, bp);
+                // 向下解压箭头
+                g.DrawLine(pen, b.P(12f, 11.2f), b.P(12f, 16.4f));
+                g.DrawLine(pen, b.P(9.4f, 14.1f), b.P(12f, 16.7f));
+                g.DrawLine(pen, b.P(14.6f, 14.1f), b.P(12f, 16.7f));
+            }
+            g.SmoothingMode = old;
+        }
     }
 }

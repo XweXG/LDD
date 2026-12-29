@@ -39,13 +39,19 @@ namespace LDD
         private static long _gameSeenAt;
         private static int _gameMiss = 0;
         private static long _lastFullScan = 0;
+        private static bool _lastFse;
+        private static int _lastFpsPid;
+        private static long _lastFpsAt;
         private static readonly object _fpsLock = new object();
         private static readonly HashSet<string> _shells = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "dwm", "csrss", "winlogon", "explorer", "taskmgr", "applicationframehost",
             "shellexperiencehost", "startmenuexperiencehost", "searchhost", "textinputhost",
             "widgetservice", "widgets", "runtimebroker", "lockapp", "logonui",
-            "xgworkshell", "xgflow", "xgsystemengine", "ldd"
+            "xgworkshell", "xgflow", "xgsystemengine", "ldd",
+            // Xbox FSE / Game Bar 壳层整屏显示，但不是游戏。
+            "xboxpcappce", "xboxpcappft", "xboxgamebarwidgets", "gamebar", "gamebarftserver",
+            "gamingservices", "gamingservicesnet", "xboxservice"
         };
 
         public static IReadOnlyList<GameWin> Windows => _wins;
@@ -72,8 +78,24 @@ namespace LDD
         private static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")]
         private static extern bool GetWindowRect(IntPtr h, out RECT r);
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int pv, int cb);
         [StructLayout(LayoutKind.Sequential)]
         private struct RECT { public int L, T, R, B; }
+
+        /// <summary>DWM cloaked 窗口虽 IsWindowVisible=true，但实际被隐藏（UWP/后台幽灵窗）。</summary>
+        private static bool IsWindowCloaked(IntPtr h)
+        {
+            try
+            {
+                int c = 0;
+                int hr = DwmGetWindowAttribute(h, 14, out c, 4); // DWMWA_CLOAKED
+                return hr == 0 && c != 0;
+            }
+            catch { return false; }
+        }
 
         public static void Refresh()
         {
@@ -82,7 +104,7 @@ namespace LDD
             {
                 try
                 {
-                    if (!Nat.IsWindowVisible(h)) return true;
+                    if (!Nat.IsWindowVisible(h) || IsIconic(h) || IsWindowCloaked(h)) return true;
                     Nat.GetWindowThreadProcessId(h, out uint pid);
                     if (pid == 0 || pid == _selfPid) return true;
                     var sb = new StringBuilder(512);
@@ -104,6 +126,7 @@ namespace LDD
                     // 系统壳/桌面合成器/本项目的壳层不是游戏；否则 dwm 重启、
                     // 任务管理器或 XG SYSTEM ENGINE 会误占游戏卡。
                     if (_shells.Contains(name)) return true;
+                    if (XboxMode.IsShellProcess(name)) return true;
                     string exe = "";
                     try { exe = p.MainModule?.FileName ?? ""; } catch { }
                     if (exe.Length > 0 && exe.EndsWith("LDD.exe", StringComparison.OrdinalIgnoreCase)) return true;
@@ -171,49 +194,239 @@ namespace LDD
             return bmp;
         }
 
-        private static readonly string[] _neverGame =
+        // ui214：游戏识别改为“白名单特征判定”，不再“整屏窗口=游戏”。
+        // 办公/教学/会议/远程/浏览器等整屏（或希沃视频展台这类无边框全屏窗口）
+        // 必须有明确游戏平台路径、游戏引擎模块/窗口类、或用户手动勾选的进程名
+        // 才算游戏，避免把正常软件误判成游戏并触发开局清理/帧率卡。
+        private static readonly HashSet<string> _neverGame = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "explorer", "ldd", "chrome", "msedge", "firefox", "opera", "brave", "vivaldi", "iexplore",
-            "code", "devenv", "notepad", "winword", "excel", "powerpnt", "wps", "acrobat",
+            "explorer", "ldd", "chrome", "msedge", "msedgewebview2", "firefox", "opera", "brave", "vivaldi", "iexplore",
+            "code", "devenv", "notepad", "winword", "excel", "powerpnt", "msaccess", "mspub", "onenote", "outlook", "olk",
+            "wps", "wpp", "et", "wpspdf", "wpscloudsvr", "wpscenter", "ksolaunch", "wpsupdate", "wpsnotify",
+            "acrobat", "acrord32", "foxitreader", "foxitpdfreader", "sumatrapdf", "pdfxcview",
             "pwsh", "powershell", "windowsterminal", "cmd", "conhost",
-            "photoshop", "illustrator", "premiere", "aftereffects", "resolve", "vlc", "potplayer", "mpv",
+            "photoshop", "illustrator", "premiere", "aftereffects", "resolve", "vlc", "potplayer", "mpv", "obs64", "obs32",
             "spotify", "discord", "teams", "zoom", "slack", "telegram", "wechat", "weixin", "qq", "tim",
-            "textinputhost", "doubao", "nvidia overlay", "nvidia share", "nvcontainer", "gamebar",
-            "gamebarftserver", "xboxgamebar", "shellExperienceHost".ToLowerInvariant(), "searchhost",
-            "startmenuexperiencehost", "lockapp", "taskmgr", "systemsettings", "applicationframehost",
+            "textinputhost", "doubao", "nvidia overlay", "nvidia share", "nvcontainer", "nvsphelper64", "nvapp", "gamebar",
+            "gamebarftserver", "xboxgamebar", "xboxpcappce", "xboxpcappft", "xboxgamebarwidgets",
+            "gamingservices", "gamingservicesnet", "xboxservice", "xboxapp", "gamingapp",
+            "shellexperiencehost", "searchhost", "startmenuexperiencehost", "lockapp", "taskmgr",
+            "systemsettings", "applicationframehost",
+            // 教学/会议/远程/办公套件
+            "easicamera", "easinote", "easinote5", "easiupdate", "easicameraGuardian".ToLowerInvariant(),
+            "sweclauncher", "wemeetapp", "wemeet", "tencentmeeting", "feishu", "lark", "dingtalk", "classin",
+            "xuexitong", "chaoxing", "zhihuishu", "todesk", "sunloginclient", "sunlogin", "anydesk", "teamviewer",
+            "rustdesk", "gameviewer", "gameviewer_remote", "soffice", "soffice.bin", "swriter", "simpress", "scalc",
             // XG Work / XG Flow 壳层会铺满整屏，不能被当成游戏去显示帧率/开局清理。
-            "xgwork", "xgworkshell", "xgflow", "xg system engine", "xgsystemengine", "xg work", "xgw",
-            "explorer"
+            "xgwork", "xgworkshell", "xgflow", "xg system engine", "xgsystemengine", "xg work", "xgw"
         };
 
-        private static bool IsFullscreenGameWindow(IntPtr h, string proc)
+        private static readonly string[] _neverGamePrefixes =
         {
+            "xgwork", "xgflow", "xgsystemengine", "xg system engine",
+            "easi", "seewo", "swec", "swen", "cvte", "hitevision",
+            "wps", "kwps", "kwpp", "kingsoft",
+            "wemeet", "tencentmeeting", "feishu", "lark", "dingtalk", "classin",
+            "todesk", "sunlogin", "teamviewer", "gameviewer",
+            "obs64", "obs32", "streamlabs", "foxit", "soffice",
+            "officeclicktorun", "msoia", "onenote", "outlook"
+        };
+
+        private static readonly string[] _nonGameHints =
+        {
+            "seewo", "希沃", "cvte", "视睿", "hitevision", "鸿合", "视频展台", "easicamera", "easinote",
+            "希沃白板", "希沃品课", "seewo visualizer", "seewo service",
+            "microsoft office", "powerpoint", "winword", "excel.exe", "wps office", "kingsoft", "金山办公",
+            "libreoffice", "openoffice", "adobe acrobat", "acrobat reader", "foxit", "sumatrapdf",
+            "classin", "tencent meeting", "voov meeting", "wemeet", "飞书", "feishu", "lark", "钉钉", "dingtalk",
+            "todesk", "向日葵", "sunlogin", "anydesk", "teamviewer", "rustdesk", "网易uu远程", "gameviewer"
+        };
+
+        private static readonly string[] _gameClassHints =
+        {
+            "UnityWndClass", "UnrealWindow", "SDL_app", "GLFW", "Valve001", "CryENGINE", "RiotWindowClass"
+        };
+
+        private static readonly string[] _gameDirHints =
+        {
+            "\\steamapps\\common\\", "\\steamapps\\workshop\\", "\\epic games\\", "\\wegameapps\\",
+            "\\xboxgames\\", "\\gog games\\", "\\gog galaxy\\games\\", "\\rockstar games\\",
+            "\\riot games\\", "\\battle.net\\", "\\battlenet\\", "\\ea games\\", "\\origin games\\",
+            "\\ubisoft game launcher\\games\\", "\\mihoyo launcher\\games\\", "\\hoyoplay\\games\\",
+            "\\bilibili game\\", "\\douyin games\\"
+        };
+
+        private sealed class ProcMeta
+        {
+            public string Exe = "", Company = "", Product = "", Desc = "";
+            public bool ModulesRead;
+            public string EngineModule = "";
+            public long AtMs;
+        }
+
+        private static readonly Dictionary<string, ProcMeta> _metaCache = new Dictionary<string, ProcMeta>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object _metaLock = new object();
+        private static string _lastDetectProc = "";
+        private static string _lastDetectReason = "";
+
+        private static bool IsConfiguredGameProcess(string proc)
+        {
+            if (string.IsNullOrEmpty(proc)) return false;
+            try
+            {
+                foreach (var raw in CFG.C.GameProcesses)
+                {
+                    string want = (raw ?? "").Trim();
+                    if (want.Length == 0) continue;
+                    if (want.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                        want = want.Substring(0, want.Length - 4);
+                    if (want.Equals(proc, StringComparison.OrdinalIgnoreCase)) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool IsNonGameProcessName(string lp0)
+        {
+            if (_neverGame.Contains(lp0)) return true;
+            foreach (var p in _neverGamePrefixes)
+                if (lp0.StartsWith(p, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        private static ProcMeta GetProcMeta(int pid, string proc)
+        {
+            string key = pid + "|" + proc;
+            long now = Environment.TickCount64;
+            lock (_metaLock)
+            {
+                if (_metaCache.TryGetValue(key, out var c) && now - c.AtMs < 60000) return c;
+            }
+            var m = new ProcMeta { AtMs = now };
+            try
+            {
+                using (var p = Process.GetProcessById(pid))
+                {
+                    try { m.Exe = p.MainModule?.FileName ?? ""; } catch { }
+                }
+            }
+            catch { }
+            if (m.Exe.Length > 0)
+            {
+                try
+                {
+                    var vi = FileVersionInfo.GetVersionInfo(m.Exe);
+                    m.Company = vi.CompanyName ?? "";
+                    m.Product = vi.ProductName ?? "";
+                    m.Desc = vi.FileDescription ?? "";
+                }
+                catch { }
+            }
+            lock (_metaLock)
+            {
+                if (_metaCache.Count > 512) _metaCache.Clear();
+                _metaCache[key] = m;
+            }
+            return m;
+        }
+
+        private static bool IsGameModuleName(string ln)
+        {
+            if (ln == "unityplayer.dll" || ln == "gameassembly.dll") return true;
+            if (ln.StartsWith("ue4-") || ln.StartsWith("ue5-")) return true;
+            if (ln == "steam_api.dll" || ln == "steam_api64.dll") return true;
+            if (ln == "gameoverlayrenderer.dll" || ln == "gameoverlayrenderer64.dll") return true;
+            if (ln == "tier0.dll" || ln == "vstdlib.dll") return true;
+            if (ln.IndexOf("easyanticheat", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (ln.IndexOf("beclient", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (ln.IndexOf("anticheatexpert", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (ln.IndexOf("gameguard", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
+        /// <summary>返回游戏特征说明；没有明确游戏特征时返回空串（默认按非游戏处理）。</summary>
+        private static string GetGameEvidence(ProcMeta m, int pid, string cls, string exe)
+        {
+            foreach (var gc in _gameClassHints)
+                if (cls.IndexOf(gc, StringComparison.OrdinalIgnoreCase) >= 0) return "class:" + gc;
+            string lp = (exe ?? "").Replace('/', '\\').ToLowerInvariant();
+            foreach (var d in _gameDirHints)
+                if (lp.Contains(d)) return "path:" + d;
+            if (lp.EndsWith("-win64-shipping.exe") || lp.EndsWith("-win32-shipping.exe"))
+                return "path:shipping-exe";
+            if (m.EngineModule.Length == 0 && !m.ModulesRead)
+            {
+                m.ModulesRead = true;
+                try
+                {
+                    using (var p = Process.GetProcessById(pid))
+                    {
+                        foreach (ProcessModule mod in p.Modules)
+                        {
+                            string ln = (mod.ModuleName ?? "").ToLowerInvariant();
+                            if (IsGameModuleName(ln)) { m.EngineModule = ln; break; }
+                        }
+                    }
+                }
+                catch { }
+            }
+            return m.EngineModule.Length > 0 ? "module:" + m.EngineModule : "";
+        }
+
+        private static bool IsFullscreenGameWindow(IntPtr h, string proc, out string reason)
+        {
+            reason = "";
             try
             {
                 string lp0 = (proc ?? "").ToLowerInvariant();
-                // XG Work 的壳层有 XGWorkShell、XGWorkShell.exe.350prev2 等多个副本名，
-                // 不能只做精确匹配，否则整屏壳层会被误判为游戏并触发“开局清理”。
-                if (lp0.StartsWith("xgwork") || lp0.StartsWith("xgflow") ||
-                    lp0.StartsWith("xgsystemengine") || lp0.StartsWith("xg system engine") ||
-                    lp0.StartsWith("xgworkshell"))
-                    return false;
-                foreach (var n in _neverGame)
-                    if (proc.Equals(n, StringComparison.OrdinalIgnoreCase)) return false;
-                if (!Nat.IsWindowVisible(h)) return false;
+                if (lp0.Length == 0) { reason = "no-proc"; return false; }
+                if (XboxMode.IsShellProcess(proc)) { reason = "xbox-shell"; return false; }
+                if (IsNonGameProcessName(lp0)) { reason = "nongame-name"; return false; }
+                if (!Nat.IsWindowVisible(h)) { reason = "hidden"; return false; }
+                if (IsIconic(h)) { reason = "minimized"; return false; }
+                if (IsWindowCloaked(h)) { reason = "cloaked"; return false; }
                 var mi = Nat.MonitorOfWork(h);
                 var mr = mi.rcMonitor;
-                if (mr.Right - mr.Left <= 0 || mr.Bottom - mr.Top <= 0) return false;
-                if (GetWindowRect(h, out var r) == false) return false;
+                if (mr.Right - mr.Left <= 0 || mr.Bottom - mr.Top <= 0) { reason = "no-monitor"; return false; }
+                if (GetWindowRect(h, out var r) == false) { reason = "no-rect"; return false; }
                 int w = r.R - r.L, hh = r.B - r.T;
-                if (w < (mr.Right - mr.Left) * 0.92 || hh < (mr.Bottom - mr.Top) * 0.85) return false;
-                if (r.L > mr.Left + 24 || r.T > mr.Top + 24 || r.R < mr.Right - 24 || r.B < mr.Bottom - 24) return false;
+                if (w < (mr.Right - mr.Left) * 0.92 || hh < (mr.Bottom - mr.Top) * 0.85) { reason = "not-fullscreen"; return false; }
+                if (r.L > mr.Left + 24 || r.T > mr.Top + 24 || r.R < mr.Right - 24 || r.B < mr.Bottom - 24) { reason = "not-fullscreen"; return false; }
                 int style = Nat.GetWindowLong(h, -16);
-                if ((style & 0x40000000) != 0) return false;           // WS_CHILD
+                if ((style & 0x40000000) != 0) { reason = "child-window"; return false; }           // WS_CHILD
                 int ex = Nat.GetWindowLong(h, Nat.GWL_EXSTYLE);
-                if ((ex & Nat.WS_EX_TOOLWINDOW) != 0) return false;      // 工具窗不是游戏
+                if ((ex & Nat.WS_EX_TOOLWINDOW) != 0) { reason = "toolwindow"; return false; }      // 工具窗不是游戏
+
+                Nat.GetWindowThreadProcessId(h, out uint wpid);
+                string title = "";
+                try
+                {
+                    var sb = new StringBuilder(512);
+                    Nat.GetWindowText(h, sb, 512);
+                    title = sb.ToString();
+                }
+                catch { }
+                string cls = "";
+                try
+                {
+                    var cb = new StringBuilder(256);
+                    Nat.GetClassName(h, cb, 256);
+                    cls = cb.ToString();
+                }
+                catch { }
+
+                var meta = GetProcMeta((int)wpid, proc);
+                string all = (meta.Exe + " " + meta.Company + " " + meta.Product + " " + meta.Desc + " " + title).ToLowerInvariant();
+                foreach (var hint in _nonGameHints)
+                    if (all.Contains(hint)) { reason = "nongame-hint:" + hint; return false; }
+
+                string ev = GetGameEvidence(meta, (int)wpid, cls, meta.Exe);
+                if (ev.Length == 0) { reason = "no-game-evidence:" + cls; return false; }
+                reason = "game:" + ev;
                 return true;
             }
-            catch { return false; }
+            catch { reason = "err"; return false; }
         }
 
         private static IntPtr FindFullscreenGame(out string proc)
@@ -224,12 +437,13 @@ namespace LDD
             {
                 try
                 {
-                    if (!Nat.IsWindowVisible(h)) return true;
+                    if (!Nat.IsWindowVisible(h) || IsIconic(h) || IsWindowCloaked(h)) return true;
                     Nat.GetWindowThreadProcessId(h, out uint pid);
                     if (pid == 0 || pid == _selfPid) return true;
                     string name = "";
                     try { name = Process.GetProcessById((int)pid).ProcessName; } catch { return true; }
-                    if (!IsFullscreenGameWindow(h, name)) return true;
+                    if (XboxMode.IsShellProcess(name)) return true;
+                    if (!IsFullscreenGameWindow(h, name, out _)) return true;
                     found = h; foundProc = name;
                     return false;
                 }
@@ -239,44 +453,169 @@ namespace LDD
             return found;
         }
 
+        /// <summary>FSE 模式下只认用户明确勾选过的游戏进程（进程级识别，不依赖前台全屏窗口）。</summary>
+        private static bool FindConfiguredGame(out string proc, out int pid, out IntPtr hwnd)
+        {
+            proc = ""; pid = 0; hwnd = IntPtr.Zero;
+            try
+            {
+                string[] wanted = new string[CFG.C.GameProcesses.Count];
+                CFG.C.GameProcesses.CopyTo(wanted);
+                foreach (string raw in wanted)
+                {
+                    string want = (raw ?? "").Trim();
+                    if (want.Length == 0) continue;
+                    if (want.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                        want = want.Substring(0, want.Length - 4);
+                    Process[] ps = null;
+                    try { ps = Process.GetProcessesByName(want); } catch { continue; }
+                    Process best = null;
+                    try
+                    {
+                        foreach (var p in ps)
+                        {
+                            try
+                            {
+                                if (p.Id == (int)_selfPid) continue;
+                                if (best == null) best = p;
+                                else if (p.MainWindowHandle != IntPtr.Zero && best.MainWindowHandle == IntPtr.Zero) best = p;
+                            }
+                            catch { }
+                        }
+                        if (best != null)
+                        {
+                            proc = best.ProcessName;
+                            pid = best.Id;
+                            try { hwnd = best.MainWindowHandle; } catch { }
+                            return true;
+                        }
+                    }
+                    finally
+                    {
+                        if (ps != null)
+                            foreach (var p in ps)
+                                if (p != null && p != best) { try { p.Dispose(); } catch { } }
+                        try { best?.Dispose(); } catch { }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private static void Loop()
         {
             while (_running)
             {
                 try
                 {
+                    bool fse = XboxMode.IsActive;
+                    if (fse != _lastFse)
+                    {
+                        _lastFse = fse;
+                        Mods.Set("game", MState.Ready, fse
+                            ? "Xbox 模式（FSE）：已选游戏进程 + 强特征整屏识别（已排除 Xbox 壳层）"
+                            : "");
+                        Log.I("游戏识别：Xbox FSE " + (fse ? "活跃：仍保留已选进程与强特征全屏识别（已排除 Xbox 壳层）" : "未激活，使用已选进程 + 全屏游戏特征识别"));
+                    }
                     var fg = GetForegroundWindow();
                     Nat.GetWindowThreadProcessId(fg, out uint pid);
                     string proc = "";
                     try { proc = Process.GetProcessById((int)pid).ProcessName; } catch { }
-                    bool isGame = CFG.C.GameWidget &&
-                        (CFG.C.GameProcesses.Contains(proc) || IsFullscreenGameWindow(fg, proc));
-                    if (!isGame && CFG.C.GameWidget && Environment.TickCount64 - _lastFullScan >= 2000)
+                    bool configured = IsConfiguredGameProcess(proc);
+                    string fgReason = "";
+                    // 即使系统报告 FSE，也保留强特征整屏识别：只认 Unity/UE/SDL/GLFW
+                    // 窗口类、游戏目录、游戏引擎模块等明确特征，并排除 Xbox 壳层/办公教学软件，
+                    // 不会再把普通整屏应用当游戏。FSE 的壳层窗口本身已被 IsShellProcess 排除。
+                    bool fgGame = CFG.C.GameWidget && proc.Length > 0
+                        && IsFullscreenGameWindow(fg, proc, out fgReason);
+                    bool isGame = CFG.C.GameWidget && (configured || fgGame);
+                    string detProc = proc, detReason = configured ? "configured" : fgReason;
+                    long scanNow = Environment.TickCount64;
+                    bool activeSession = _lastGame.Length > 0;
+                    if (!isGame && CFG.C.GameWidget && (activeSession || scanNow - _lastFullScan >= 2000))
                     {
-                        _lastFullScan = Environment.TickCount64;
-                        // 游戏窗口可能暂时不在前台（切到桌面/任务栏），只要整屏游戏窗口还在，就继续算游戏会话
-                        var gh = FindFullscreenGame(out string gp);
-                        if (gh != IntPtr.Zero)
+                        _lastFullScan = scanNow;
+                        // 优先识别用户勾选的游戏进程：窗口化/无边框/FSE 托管/切到桌面都算在游戏会话内。
+                        if (FindConfiguredGame(out string gp, out int gpid, out IntPtr gh))
                         {
-                            fg = gh; proc = gp; isGame = true;
-                            Nat.GetWindowThreadProcessId(fg, out pid);
+                            fg = gh; proc = gp; pid = (uint)gpid; isGame = true;
+                            detProc = gp; detReason = "configured";
                         }
+                        else
+                        {
+                            // 游戏窗口可能暂时不在前台（切到桌面/任务栏），只要整屏游戏窗口还在，就继续算游戏会话
+                            var gh2 = FindFullscreenGame(out string gp2);
+                            if (gh2 != IntPtr.Zero)
+                            {
+                                fg = gh2; proc = gp2; isGame = true;
+                                Nat.GetWindowThreadProcessId(fg, out pid);
+                                detProc = gp2; detReason = "fullscreen-scan";
+                            }
+                        }
+                    }
+                    if (CFG.C.GameWidget && detProc.Length > 0 && detReason.Length > 0
+                        && (detProc != _lastDetectProc || detReason != _lastDetectReason))
+                    {
+                        _lastDetectProc = detProc;
+                        _lastDetectReason = detReason;
+                        Log.I("游戏识别：" + detProc + " → " + (isGame ? "游戏" : "非游戏") + "（" + detReason + "）");
                     }
                     if (isGame)
                     {
                         _gameMiss = 0;
                         string name = proc;
                         foreach (var w in _wins) if (w.Process == proc && w.Title.Length > 3) { name = w.Title; break; }
-                        // 非管理员 ETW/PresentMon 都无权限，直接跳过，避免每秒刷日志/起进程
-                        // ui185：主路径改为自建 DXGI ETW 实时会话直接数 Present 事件（不再每秒起 PresentMon 子进程）；
-                        // 只有 ETW 会话起不来时才回退到旧的 PresentMon 子进程采集。
+                        // 非管理员 ETW/PresentMon 都无权限，直接给出 -1，不启动子进程空转。
+                        // 管理员：DXGI+D3D9 ETW 常驻会话（按 SwapChain 去重/分桶），失败才回退 PresentMon。
                         int fps = -1;
                         if (App.IsAdmin)
                         {
-                            if (DxgiFps.EnsureStarted()) fps = DxgiFps.GetFps((int)pid);
+                            bool dxgiStarted = DxgiFps.EnsureStarted();
+                            if (dxgiStarted)
+                            {
+                                fps = DxgiFps.GetFps((int)pid);
+                                // 刚启动/刚切回游戏时第一批 ETW 事件可能晚于本次采样：
+                                // 短等 160ms 再取一次，提高首帧与切场景后的帧率命中率。
+                                if (fps < 0)
+                                {
+                                    Thread.Sleep(160);
+                                    fps = DxgiFps.GetFps((int)pid);
+                                }
+                                // ETW 仍在持续收帧但当前窗口样本不足（例如短暂掉到 1fps/加载中）
+                                // 时沿用 1.5 秒内的上一有效值，避免帧率卡在 -1 闪烁。
+                                if (fps < 0 && DxgiFps.SeenRecently((int)pid))
+                                {
+                                    lock (_fpsLock)
+                                    {
+                                        if (_lastFpsPid == (int)pid && _lastFps >= 0
+                                            && Environment.TickCount64 - _lastFpsAt < 1500)
+                                            fps = _lastFps;
+                                    }
+                                }
+                                // DXGI ETW 会话在跑但没有该进程的 Present 样本（Vulkan/反作弊拦截/非 DXGI 呈现路径）：
+                                // 每 2.5 秒回退一次 PresentMon，避免一直卡在“待就绪”。
+                                if (fps < 0)
+                                {
+                                    long nowPm = Environment.TickCount64;
+                                    if (_lastPmFallbackPid != (int)pid || nowPm - _lastPmFallbackAt >= 2500)
+                                    {
+                                        _lastPmFallbackPid = (int)pid;
+                                        _lastPmFallbackAt = nowPm;
+                                        int pm = QueryFps((int)pid);
+                                        if (pm >= 0) { fps = pm; _lastPmErr = ""; }
+                                    }
+                                }
+                            }
                             else fps = QueryFps((int)pid);
                         }
-                        lock (_fpsLock) { _lastFps = fps; }
+                        lock (_fpsLock)
+                        {
+                            _lastFps = fps;
+                            _lastFpsPid = (int)pid;
+                            _lastFpsAt = Environment.TickCount64;
+                            if (!App.IsAdmin) _lastPmErr = "need-admin";
+                        }
                         Mods.Raise("game", new GameItem { Name = name, Fps = fps, FpsReady = fps >= 0 });
                         if (_lastGame != proc)
                         {
@@ -373,6 +712,8 @@ namespace LDD
         private static string _lastPmErr = "";
         private static long _lastPmLogAt;
         private static long _lastPmDbgAt;
+        private static long _lastPmFallbackAt;
+        private static int _lastPmFallbackPid;
         private const string PmSession = "LDDPM";
 
         private static void PmLog(string msg)
@@ -511,12 +852,33 @@ namespace LDD
         {
             string p = PresentMonPath();
             string e = _lastPmErr ?? "";
-            return DxgiFps.Status() + "|" + (p ?? "未找到") + "|admin=" + App.IsAdmin + (e.Length > 0 ? "|last=" + e : "");
+            return DxgiFps.Status() + "|" + (p ?? "未找到") + "|admin=" + App.IsAdmin
+                + (!App.IsAdmin ? "|need-admin" : "") + (e.Length > 0 ? "|last=" + e : "")
+                + "|fse=" + XboxMode.IsActive;
+        }
+
+        public static string FpsDiagText()
+        {
+            int fps, pid; long at;
+            lock (_fpsLock) { fps = _lastFps; pid = _lastFpsPid; at = _lastFpsAt; }
+            return "fps: admin=" + App.IsAdmin
+                + " | fse=" + XboxMode.IsActive
+                + " | lastPid=" + pid + " lastFps=" + fps
+                + " | ageMs=" + (at > 0 ? (Environment.TickCount64 - at).ToString() : "-")
+                + " | " + DxgiFps.Status()
+                + " | presentMon=" + (PresentMonPath() ?? "missing")
+                + " | detect=" + (_lastDetectProc.Length == 0 ? "-" : _lastDetectProc + ":" + _lastDetectReason)
+                + " | lastErr=" + (string.IsNullOrEmpty(_lastPmErr) ? "-" : _lastPmErr);
         }
 
         public static int ProbeFps(int pid)
         {
-            if (App.IsAdmin && DxgiFps.EnsureStarted())
+            if (!App.IsAdmin)
+            {
+                _lastPmErr = "need-admin";
+                return -1;
+            }
+            if (DxgiFps.EnsureStarted())
             {
                 // 会话刚启动时第一帧数据要几百毫秒才到，最多等 1.5 秒
                 for (int i = 0; i < 15; i++)
@@ -525,7 +887,12 @@ namespace LDD
                     if (f >= 0) return f;
                     Thread.Sleep(100);
                 }
-                return DxgiFps.GetFps(pid);
+                int last = DxgiFps.GetFps(pid);
+                if (last >= 0) return last;
+                // DXGI ETW 没采到该进程时回退 PresentMon（与常驻采样路径一致）
+                int pm = QueryFps(pid);
+                if (pm >= 0) _lastPmErr = "";
+                return pm;
             }
             return QueryFps(pid);
         }

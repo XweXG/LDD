@@ -14,6 +14,7 @@ namespace LDD
     {
         internal const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         internal const string RunName = "LDD_Island";
+        internal const string AutoStartTask = "LDD_Island";
 
         public static IslandForm Island;
         public static bool IsAdmin;
@@ -30,10 +31,21 @@ namespace LDD
             Mods.Register("ipc", "对外调度");
             Mods.Register("gpu", "显卡与游戏优化");
             Mods.Register("tray", "托盘");
+            Mods.Register("xbox", "Xbox 模式适配（FSE）");
+            try
+            {
+                bool fse = XboxMode.Refresh(true);
+                Mods.Set("xbox", MState.Ready, fse
+                    ? "FSE 活跃：系统单窗口合成会隐藏桌面悬浮层，按 Win+F11 退出后可显示"
+                    : "未处于 Xbox 模式；FSE 壳层已加入游戏误判排除");
+            }
+            catch (Exception ex) { Mods.Set("xbox", MState.Disabled, ex.Message); }
 
             // 独立兼容开关：启动时只同步 XG Flow 排除名单，不重启第三方进程。
             if (CFG.C.XgFlowCompat) XgFlowCompat.Set(true);
 
+            try { DndWatch.Start(); } catch { }
+            DndWatch.Refresh();
             Island = new IslandForm();
             Log.I("[boot] Island 构造完成，即将 Show()");
             Island.ForceOffscreen();
@@ -61,6 +73,8 @@ namespace LDD
                     PhoneNotifyHub.Start();
                     AiLaunchHub.Start();
                     ExportWatch.Start();
+                    ExtractHub.Start();
+                    ClockHub.Start();
                     AiWatch.Start();
                     AudioHub.Start();
                     PerfHub.Start();
@@ -98,7 +112,7 @@ namespace LDD
             catch (Exception ex) { Log.W("暴力模式界面恢复失败：" + ex.Message); }
         }
 
-        private static bool DetectAdmin()
+        internal static bool DetectAdmin()
         {
             try
             {
@@ -123,7 +137,85 @@ namespace LDD
                     if (k?.GetValue(RunName) != null) return true;
             }
             catch { }
-            return false;
+            return AutoStartTaskExists();
+        }
+
+        private static bool AutoStartTaskExists()
+        {
+            try
+            {
+                var psi = new ProcessStartInfo("schtasks.exe")
+                {
+                    UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardOutput = true, RedirectStandardError = true
+                };
+                psi.ArgumentList.Add("/Query");
+                psi.ArgumentList.Add("/TN");
+                psi.ArgumentList.Add(AutoStartTask);
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null) return false;
+                    try { p.StandardOutput.ReadToEndAsync(); p.StandardError.ReadToEndAsync(); } catch { }
+                    if (!p.WaitForExit(1500)) { try { p.Kill(); } catch { } return false; }
+                    return p.ExitCode == 0;
+                }
+            }
+            catch { return false; }
+        }
+
+        private static bool CreateAutoStartTask(string exe)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo("schtasks.exe")
+                {
+                    UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardOutput = true, RedirectStandardError = true
+                };
+                psi.ArgumentList.Add("/Create");
+                psi.ArgumentList.Add("/TN"); psi.ArgumentList.Add(AutoStartTask);
+                psi.ArgumentList.Add("/TR"); psi.ArgumentList.Add("\"" + exe + "\"");
+                psi.ArgumentList.Add("/SC"); psi.ArgumentList.Add("ONLOGON");
+                psi.ArgumentList.Add("/RL"); psi.ArgumentList.Add("HIGHEST");
+                psi.ArgumentList.Add("/F");
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null) return false;
+                    string so = p.StandardOutput.ReadToEnd();
+                    string se = p.StandardError.ReadToEnd();
+                    if (!p.WaitForExit(4000)) { try { p.Kill(); } catch { } return false; }
+                    if (p.ExitCode == 0) return true;
+                    Log.W("计划任务自启创建失败（rc=" + p.ExitCode + "）：" + (se + so).Trim().Replace("\r", " ").Replace("\n", " "));
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.W("计划任务自启创建异常：" + ex.Message);
+                return false;
+            }
+        }
+
+        private static void DeleteAutoStartTask()
+        {
+            try
+            {
+                var psi = new ProcessStartInfo("schtasks.exe")
+                {
+                    UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardOutput = true, RedirectStandardError = true
+                };
+                psi.ArgumentList.Add("/Delete");
+                psi.ArgumentList.Add("/TN"); psi.ArgumentList.Add(AutoStartTask);
+                psi.ArgumentList.Add("/F");
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null) return;
+                    try { p.StandardOutput.ReadToEndAsync(); p.StandardError.ReadToEndAsync(); } catch { }
+                    if (!p.WaitForExit(2000)) { try { p.Kill(); } catch { } }
+                }
+            }
+            catch { }
         }
 
         public static void AutoStartEnsure()
@@ -131,7 +223,8 @@ namespace LDD
             string exe = Process.GetCurrentProcess().MainModule.FileName;
             if (!CFG.C.AutoStart)
             {
-                // 关闭自启：HKCU/HKLM 两处都清掉，避免旧版 HKLM 残留继续拉起。
+                // 关闭自启：HKCU/HKLM Run 与计划任务都清掉，避免旧版残留继续拉起。
+                DeleteAutoStartTask();
                 try
                 {
                     using (var k = Registry.CurrentUser.OpenSubKey(RunKey, true))
@@ -148,7 +241,27 @@ namespace LDD
                 return;
             }
 
-            // 优先写 HKCU：普通用户权限即可生效，不需要每次登录都过 UAC。
+            // 管理员运行时优先注册“登录时以最高权限运行”的计划任务：
+            // 这样开机自启的 LDD 直接带管理员令牌，DXGI/PresentMon 帧率捕获可用，且不弹 UAC。
+            if (IsAdmin && CreateAutoStartTask(exe))
+            {
+                try
+                {
+                    using (var k = Registry.CurrentUser.OpenSubKey(RunKey, true))
+                        k?.DeleteValue(RunName, false);
+                }
+                catch { }
+                try
+                {
+                    using (var k = Registry.LocalMachine.OpenSubKey(RunKey, true))
+                        k?.DeleteValue(RunName, false);
+                }
+                catch { }
+                Mods.Set("autostart", MState.Ready, "计划任务（管理员，无 UAC）");
+                return;
+            }
+
+            // 普通权限回退 HKCU：普通用户权限即可生效。
             try
             {
                 using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
@@ -204,6 +317,8 @@ namespace LDD
             SafeStop("Game", GameHub.Stop);
             SafeStop("AiLaunch", AiLaunchHub.Stop);
             SafeStop("ExportWatch", ExportWatch.Stop);
+            SafeStop("Extract", ExtractHub.Stop);
+            SafeStop("Clock", ClockHub.Stop);
             SafeStop("AiWatch", AiWatch.Stop);
             SafeStop("Pipe", Pipe.Stop);
 

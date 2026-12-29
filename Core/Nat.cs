@@ -118,6 +118,23 @@ namespace LDD
         internal static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
 
         [DllImport("user32.dll")]
+        internal static extern uint GetDpiForWindow(IntPtr hwnd);
+
+        internal static int DpiOf(IntPtr hwnd)
+        {
+            try
+            {
+                if (hwnd != IntPtr.Zero)
+                {
+                    uint d = GetDpiForWindow(hwnd);
+                    if (d >= 72 && d <= 480) return (int)d;
+                }
+            }
+            catch { }
+            return 96;
+        }
+
+        [DllImport("user32.dll")]
         internal static extern bool SetForegroundWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]

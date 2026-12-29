@@ -137,11 +137,22 @@ namespace LDD
                     App.Island?.ResetRenderStats();
                     return Ok("stats reset");
                 }
+                if (cmd.StartsWith("click-at ", StringComparison.OrdinalIgnoreCase))
+                {
+                    string[] cp = cmd.Substring(9).Trim().Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries);
+                    int cx, cy;
+                    if (cp.Length >= 2 && int.TryParse(cp[0], out cx) && int.TryParse(cp[1], out cy))
+                    {
+                        App.Island?.BeginInvoke(new Action(() => App.Island.DebugClick(cx, cy)));
+                        return Ok("click-at " + cx + "," + cy);
+                    }
+                    return Err("click-at <x> <y>");
+                }
                 if (cmd == "collapse")
                 {
                     // 自动化回归口：直接走用户点击面板后的同一条 Collapse 路径，
                     // 避免用鼠标消息在 layered 窗口上做不可靠的注入。
-                    App.Island?.BeginInvoke(new Action(() => App.Island.Collapse()));
+                    App.Island?.BeginInvoke(new Action(() => App.Island.UserCollapse()));
                     return Ok("collapse");
                 }
                 if (cmd.StartsWith("xgwork-ai", StringComparison.OrdinalIgnoreCase))
@@ -258,6 +269,16 @@ namespace LDD
                     return Ok(PhoneNotifyHub.StateText());
                 if (cmd.StartsWith("phone-scan", StringComparison.OrdinalIgnoreCase))
                     return Ok(PhoneNotifyHub.ScanText());
+                if (cmd.Equals("notify-state", StringComparison.OrdinalIgnoreCase))
+                    return Ok(NotifyHub.CaptureStateText() + " | " + PhoneNotifyHub.StateText());
+                if (cmd.StartsWith("notify-filter", StringComparison.OrdinalIgnoreCase))
+                    return Ok(NotifyHub.EvaluateFilter(cmd.Substring("notify-filter".Length).Trim()));
+                if (cmd.Equals("xbox-state", StringComparison.OrdinalIgnoreCase))
+                    return Ok(XboxMode.StatusText());
+                if (cmd.Equals("xbox-exit", StringComparison.OrdinalIgnoreCase))
+                    return Ok(XboxMode.RequestExit());
+                if (cmd.Equals("fps-state", StringComparison.OrdinalIgnoreCase))
+                    return Ok(GameHub.FpsDiagText());
                 if (cmd.StartsWith("export-watch", StringComparison.OrdinalIgnoreCase))
                 {
                     // ui183：外部导出探测（剪映/CapCut、达芬奇、Photoshop）的诊断口：
@@ -278,6 +299,71 @@ namespace LDD
                     if (island.IsHandleCreated && island.InvokeRequired)
                         return (string)island.Invoke(new Func<string>(() => island.AiStateJson()));
                     return island.AiStateJson();
+                }
+                // ---------- ui205：紧凑胶囊 / 免打扰 / 解压进度诊断 ----------
+                if (cmd.Equals("compact-state", StringComparison.OrdinalIgnoreCase))
+                {
+                    var island = App.Island;
+                    if (island == null) return Ok("no island");
+                    if (island.IsHandleCreated && island.InvokeRequired)
+                        return (string)island.Invoke(new Func<string>(() => island.CompactDebug()));
+                    return island.CompactDebug();
+                }
+                if (cmd.Equals("dnd-state", StringComparison.OrdinalIgnoreCase))
+                    return Ok(DndWatch.StatusText());
+                if (cmd.StartsWith("compact-set", StringComparison.OrdinalIgnoreCase))
+                {
+                    var cp = cmd.Substring("compact-set".Length).Trim().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (cp.Length < 2) return Err("compact-set only|dnd|notify|ai|media|device|extract|extract-capture <value>");
+                    string key = cp[0].ToLowerInvariant();
+                    int iv = 0; bool okv = int.TryParse(cp[1], out iv);
+                    switch (key)
+                    {
+                        case "only": c.CompactOnly = iv != 0; break;
+                        case "dnd": c.CompactFollowDnd = iv != 0; break;
+                        case "notify": c.CompactNotifyMode = Math.Max(0, Math.Min(2, iv)); break;
+                        case "ai": c.CompactAiMode = Math.Max(0, Math.Min(2, iv)); break;
+                        case "media": c.CompactMediaMode = Math.Max(0, Math.Min(2, iv)); break;
+                        case "device": c.CompactDeviceMode = Math.Max(0, Math.Min(2, iv)); break;
+                        case "extract": c.CompactExtractMode = Math.Max(0, Math.Min(2, iv)); break;
+                        case "extract-capture": c.ExtractCaptureOn = iv != 0; break;
+                        default: return Err("unknown compact-set key " + key);
+                    }
+                    if (!okv && key != "only" && key != "dnd" && key != "extract-capture") return Err("compact-set value must be int");
+                    CFG.RequestSave();
+                    App.Island?.BeginInvoke(new Action(() => App.Island.OnCompactEnvironmentChanged("IPC compact-set " + key + "=" + cp[1])));
+                    return Ok("compact-set " + key + "=" + cp[1]);
+                }
+                if (cmd.Equals("extract-state", StringComparison.OrdinalIgnoreCase))
+                    return Ok(ExtractHub.StatusText());
+                if (cmd.Equals("extract-scan", StringComparison.OrdinalIgnoreCase))
+                    return Ok(ExtractHub.ScanOnceText());
+                if (cmd.StartsWith("extract-test", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 只用于 UI 渲染验证：注入一条明确标注为“模拟解压”的进度事件，不参与自动捕获。
+                    string v = cmd.Substring("extract-test".Length).Trim();
+                    var parts = v.Split(new[] { '|' }, StringSplitOptions.None);
+                    string mode = parts.Length > 0 ? parts[0].Trim().ToLowerInvariant() : "";
+                    string archive = parts.Length > 1 && parts[1].Trim().Length > 0 ? parts[1].Trim() : "demo.zip";
+                    int pct = 50;
+                    if (parts.Length > 2) int.TryParse(parts[2].Trim(), out pct);
+                    bool done = mode == "done";
+                    bool stop = mode == "stop";
+                    var ex = new ExtractItem
+                    {
+                        Key = "sim|" + archive,
+                        App = "模拟解压",
+                        ExePath = "",
+                        Pid = 0,
+                        Archive = archive,
+                        Detail = done ? "全部文件已解压完成" : (stop ? "窗口已关闭" : "正在解压 test.bin"),
+                        Percent = done ? 100 : (pct < 0 ? -1 : Math.Max(0, Math.Min(100, pct))),
+                        Working = !done && !stop,
+                        Done = done,
+                        EndNote = done ? "解压完成" : (stop ? "解压已停止" : "")
+                    };
+                    Mods.Raise("extract", ex);
+                    return Ok("extract-test " + (mode.Length == 0 ? "working" : mode) + " " + ex.Percent + "% " + archive);
                 }
                 if (cmd.StartsWith("ai-open", StringComparison.OrdinalIgnoreCase))
                 {
@@ -347,7 +433,7 @@ namespace LDD
                 if (cmd.Equals("portal-clear", StringComparison.OrdinalIgnoreCase))
                 {
                     PortalHub.Clear();
-                    App.Island?.BeginInvoke(new Action(() => App.Island.Collapse()));
+                    App.Island?.BeginInvoke(new Action(() => App.Island.UserCollapse()));
                     return Ok("portal cleared");
                 }
                 if (cmd.StartsWith("spec-demo", StringComparison.OrdinalIgnoreCase))
@@ -461,6 +547,7 @@ namespace LDD
                             App.Island?.BeginInvoke(new Action(() => App.Island.Show(IslandForm.Kind.Perf, 6000)));
                             break;
                         case "media": Mods.Raise("media", new MediaItem { Title = "演示曲目", Artist = "IPC", Playing = true }); break;
+                        case "media-paused": Mods.Raise("media", new MediaItem { Title = "演示曲目", Artist = "IPC", Playing = false }); break;
                         case "phone":
                             if (!PhoneNotifyHub.ReplayLatest()) return Err("no phone notification");
                             break;
@@ -670,6 +757,11 @@ namespace LDD
                 {
                     App.Island?.BeginInvoke(new Action(() => App.Restart()));
                     return Ok("restarting");
+                }
+                if (cmd.Equals("relaunch-admin", StringComparison.OrdinalIgnoreCase))
+                {
+                    System.Threading.ThreadPool.QueueUserWorkItem(_ => { try { App.RelaunchAsAdmin(); } catch { } });
+                    return Ok("relaunching admin");
                 }
                 if (cmd.Equals("clean", StringComparison.OrdinalIgnoreCase))
                 {
